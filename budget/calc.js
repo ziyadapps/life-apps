@@ -41,7 +41,7 @@
    */
   var PAYDAYS = [
     { from: "2000-01", day: 25 },
-    { from: "2026-11", day: 27 }, // new employer: first paid on 26 Nov 2026 (the 27th is a Friday)
+    { from: "2026-11", day: 25 }, // new employer: first paid on 26 Nov 2026 (the 27th is a Friday)
   ];
 
   function paydayOf(y, m) {
