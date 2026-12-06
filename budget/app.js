@@ -474,7 +474,8 @@
           })));
         var tone = left < 0 || monthLeft <= 0 ? "bad" : safe < cap - 0.005 ? "warn" : null;
         var end = f ? f.atPace : monthLeft;
-        var fcText = !f ? "" : end < -0.005 ? "At your pace of " + money(f.perDay) + " a day, the month ends " + money(-end) + " short." : "At your pace of " + money(f.perDay) + " a day, the month ends with " + money(end) + " spare.";
+        function whole(v) { var w = Math.round(Math.abs(v)).toLocaleString("en-US"); return w + (v < -0.5 ? " short" : " spare"); }
+        var fcText = !f ? "" : "Ends " + whole(f.atCap) + " at " + Calc.money(f.capDay, { whole: true }) + " a day, " + whole(f.atPace) + " at your pace";
         return h(
           "a",
           { class: "daily", href: "#/env/" + e.id, "data-tone": tone, id: "daily-" + e.id },
@@ -604,41 +605,41 @@
         h("span", { class: "banner-text" }, "The extra comes out of Remaining when the month rolls. Tap to see the payments.")));
     });
 
-    /* in each group, envelopes with nothing to watch fold into one row; tap to open */
+    /* envelopes in each group; paid bills and empty envelopes fold into two rows at the bottom */
+    var settledBills = [];
+    var empties = [];
     GROUPS.concat(["Other"]).forEach(function (g) {
       var envs = activeEnvs().filter(function (e) {
         if (e.kind === "remaining") return false;
         return (GROUPS.indexOf(e.group) >= 0 ? e.group : "Other") === g;
       });
       if (g === "Funds" && S.model.index.remaining) envs.push(env(S.model.index.remaining));
-      if (!envs.length) return;
       var shown = [];
-      var empty = [];
       envs.forEach(function (e) {
-        (mo && isEmpty(e, mo) ? empty : shown).push(e);
+        if (mo && isEmpty(e, mo)) (e.kind === "bill" ? settledBills : empties).push(e);
+        else shown.push(e);
       });
-      var box = h("div", null);
-      if (shown.length) {
-        var list = h("div", { class: "list" });
-        shown.forEach(function (e) { list.appendChild(envRow(e, mo, M)); });
-        box.appendChild(list);
-      }
-      if (empty.length) {
-        var open = foldState(g);
-        var foldList = h("div", { class: "list empties", id: "empty-list-" + g.toLowerCase(), style: shown.length ? "margin-top:8px" : "" });
-        empty.forEach(function (e) { foldList.appendChild(envRow(e, mo, M)); });
-        foldList.hidden = !open;
-        var head = h("button", { type: "button", class: "fold", id: "empty-toggle-" + g.toLowerCase(), "aria-expanded": String(open), style: shown.length ? "margin-top:8px" : "", onclick: function () {
-          var now = foldList.hidden;
-          foldList.hidden = !now;
-          head.setAttribute("aria-expanded", String(now));
-          foldState(g, now);
-        } }, h("span", null, empty.length + " empty"), h("span", { class: "fold-sub" }, empty.map(function (e) { return e.name; }).join(", ")));
-        box.appendChild(head);
-        box.appendChild(foldList);
-      }
-      main.appendChild(section(g, box));
+      if (!shown.length) return;
+      var list = h("div", { class: "list" });
+      shown.forEach(function (e) { list.appendChild(envRow(e, mo, M)); });
+      main.appendChild(section(g, list));
     });
+    function foldBox(key, label, envs) {
+      if (!envs.length) return;
+      var open = foldState(key);
+      var foldList = h("div", { class: "list", id: key + "-list", style: "margin-top:8px" });
+      envs.forEach(function (e) { foldList.appendChild(envRow(e, mo, M)); });
+      foldList.hidden = !open;
+      var head = h("button", { type: "button", class: "fold", id: key + "-toggle", "aria-expanded": String(open), onclick: function () {
+        var now = foldList.hidden;
+        foldList.hidden = !now;
+        head.setAttribute("aria-expanded", String(now));
+        foldState(key, now);
+      } }, h("span", null, label), h("span", { class: "fold-sub" }, envs.map(function (e) { return e.name; }).join(", ")));
+      main.appendChild(h("section", { class: "section" }, head, foldList));
+    }
+    foldBox("empty", empties.length + " empty", empties);
+    foldBox("settled", "Settled this month (" + settledBills.length + ")", settledBills);
 
     if (mo) {
       main.appendChild(
