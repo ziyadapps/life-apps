@@ -342,6 +342,20 @@
     var months = [];
     for (var m = start; m <= last; m = addMonths(m, 1)) months.push(m);
 
+    /* net spending by day, per envelope and per account (refunds count back) */
+    var spentBy = { env: {}, acct: {} };
+    lines.forEach(function (l) {
+      if (l.kind !== "payment") return;
+      if (l.env) {
+        var te = (spentBy.env[l.env] = spentBy.env[l.env] || {});
+        te[l.date] = r2((te[l.date] || 0) - l.amount);
+      }
+      if (l.acct) {
+        var ta = (spentBy.acct[l.acct] = spentBy.acct[l.acct] || {});
+        ta[l.date] = r2((ta[l.date] || 0) - l.amount);
+      }
+    });
+
     var byMonth = {};
     var envCarry = {};
     var acctCarry = {};
@@ -422,8 +436,15 @@
       envCarry = {};
       var toRemaining = 0;
       ix.envs.forEach(function (e) {
-        if (e.kind === "bill") toRemaining += envOut[e.id].left;
-        else envCarry[e.id] = envOut[e.id].left;
+        if (e.kind === "bill") {
+          var bl = envOut[e.id].left;
+          /* a bill that ends over its budget is not hidden inside Remaining: it is reported */
+          if (bl < -0.005 && funded) {
+            envOut[e.id].billOver = r2(-bl);
+            issues.push({ kind: "bill-over", month: month, env: e.id, over: r2(-bl) });
+          }
+          toRemaining += bl;
+        } else envCarry[e.id] = envOut[e.id].left;
       });
       if (ix.remaining) envCarry[ix.remaining] = (envCarry[ix.remaining] || 0) + toRemaining;
       acctCarry = {};
@@ -451,6 +472,7 @@
       byMonth: byMonth,
       index: ix,
       issues: issues,
+      spentBy: spentBy,
       reserves: reserveBalances(data),
     };
   }
@@ -588,9 +610,12 @@
         if (!date || date > today) return;
         var id = billId(month, e.id);
         if (existing(id)) return;
+        /* only a payment that is this bill counts: labelled Bill, kind bill, or within 1 of the budget */
         var paid = (data.payments || []).some(function (p) {
+          if (p.del || p.kind === "opening") return false;
           var pe = findEnv(ix, p.env);
-          return pe && pe.id === e.id && monthOf(dateOf(p)) === month;
+          if (!pe || pe.id !== e.id || monthOf(dateOf(p)) !== month) return false;
+          return p.label === "Bill" || p.kind === "bill" || Math.abs(num(p.amount) - amount) <= 1;
         });
         if (paid) return;
         out.push({ id: id, date: date, env: e.id, acct: homeOf(ix, e.id) || "", amount: amount, label: "Bill", note: "", kind: "bill", source: "auto" });
@@ -646,37 +671,432 @@
   /*  planned purchases                                                */
   /* ---------------------------------------------------------------- */
 
+  /** The type of a planned purchase: instalment, oneoff or inflow. Tamara, Tabby and "instal" names default to instalment. */
+  function itemType(it) {
+    var t = String((it && it.type) || "").toLowerCase();
+    if (t === "installment") t = "instalment";
+    if (t === "instalment" || t === "oneoff" || t === "inflow") return t;
+    return /tamara|tabby|instal/i.test(String((it && it.name) || "")) ? "instalment" : "oneoff";
+  }
+
   /**
    * A list of things to buy from one envelope, in your order. What is saved
    * now pays for them from the top; the monthly amount arrives each payday
-   * for the rest. Each item comes back with:
+   * for the rest. Items have a type:
+   *   oneoff      waits in the queue, in order (the default)
+   *   instalment  has a fixed due date (by) and is never delayed by the queue
+   *   inflow      money expected in: it adds to what is saved, from its date
+   * Instalments due before a one-off is ready are taken out of what is saved
+   * first, so the queue never spends money an instalment needs.
+   * Each item comes back with:
    *   state   ready (affordable now) | later (paydays away) | stuck (nothing goes in each month)
-   *   months  paydays until it is affordable; date: that payday
+   *           | due (an instalment) | inflow
+   *   months  paydays until it is affordable; date: that payday (instalments: the due date)
    *   late    it will not be ready by the date you want it; needMonthly: the monthly amount that would make it
+   * opts.today: the date "now" means (default: the month's first day)
    */
-  function purchasePlan(items, saved, monthly, month) {
-    var cum = 0;
+  function purchasePlan(items, saved, monthly, month, opts) {
     saved = num(saved);
     monthly = num(monthly);
-    return items.map(function (it) {
+    var now = (opts && opts.today) || range(month).start;
+    var typed = items.map(function (it) {
+      return { item: it, type: itemType(it) };
+    });
+    function dateAt(k) {
+      return k === 0 ? now : range(addMonths(month, k)).start;
+    }
+    /*
+     * Money known to arrive or leave by a date, other than the monthly amount.
+     * Buying now has to leave what instalments need before the next payday, so
+     * for "now" instalments due before that payday are taken out.
+     */
+    var nextPay = range(addMonths(month, 1)).start;
+    function adjust(date) {
+      var v = 0;
+      typed.forEach(function (x) {
+        var by = x.item.by || "";
+        if (x.type === "inflow" && (!by || by <= date)) v += num(x.item.price);
+        if (x.type === "instalment" && by && (date === now ? by < nextPay : by <= date)) v -= num(x.item.price);
+      });
+      return v;
+    }
+    var cum = 0;
+    return typed.map(function (x) {
+      var it = x.item;
+      var out = { item: it, type: x.type, cum: 0, state: "ready", months: 0, date: null, late: false, needMonthly: null };
+      if (x.type === "inflow") {
+        out.state = "inflow";
+        out.date = it.by || null;
+        return out;
+      }
+      if (x.type === "instalment") {
+        out.state = "due";
+        out.date = it.by || null;
+        out.days = it.by ? daysBetween(now, it.by) : null;
+        out.cum = r2(num(it.price));
+        return out;
+      }
       cum = r2(cum + num(it.price));
-      var out = { item: it, cum: cum, state: "ready", months: 0, date: null, late: false, needMonthly: null };
-      var need = r2(cum - saved);
-      if (need > 0) {
-        if (monthly > 0) {
-          out.state = "later";
-          out.months = Math.ceil(need / monthly - 1e-9);
-          out.date = range(addMonths(month, out.months)).start;
-        } else out.state = "stuck";
+      out.cum = cum;
+      var k = 0;
+      while (k <= 600 && saved + monthly * k + adjust(dateAt(k)) < cum - 0.005) {
+        if (monthly <= 0) {
+          k = 601;
+          break;
+        }
+        k++;
+      }
+      var need = r2(cum - saved - adjust(now));
+      if (k > 600) out.state = "stuck";
+      else if (k > 0) {
+        out.state = "later";
+        out.months = k;
+        out.date = dateAt(k);
       }
       if (it.by && out.state !== "ready") {
-        var k = 0;
-        while (k < 600 && range(addMonths(month, k + 1)).start <= it.by) k++;
+        var j = 0;
+        while (j < 600 && dateAt(j + 1) <= it.by) j++;
         out.late = out.state === "stuck" || out.date > it.by;
-        if (out.late) out.needMonthly = k ? Math.ceil(need / k) : null;
+        if (out.late) out.needMonthly = j ? Math.ceil((cum - saved - adjust(it.by)) / j) : null;
       }
       return out;
     });
+  }
+
+  /**
+   * What the planned purchases ask of the envelope's money soon.
+   * left: the envelope's balance now. Instalments and one-offs with a date count; inflows do not.
+   *   due30        total due from today to 30 days ahead (overdue included)
+   *   beforePayday instalments due before the next payday
+   *   free         left minus those instalments
+   *   list         the instalments counted, with dates
+   */
+  function purchaseSummary(items, left, today) {
+    var nextPay = range(addMonths(monthOf(today), 1)).start;
+    var horizon = ymd(new Date(noon(today).getTime() + 30 * 86400000));
+    var due30 = 0;
+    var before = 0;
+    var list = [];
+    var oneoffs = 0;
+    var instal = 0;
+    var inflow = 0;
+    items.forEach(function (it) {
+      var t = itemType(it);
+      var price = num(it.price);
+      if (t === "inflow") inflow += price;
+      else if (t === "instalment") instal += price;
+      else oneoffs += price;
+      if (t === "inflow" || !it.by) return;
+      if (it.by <= horizon) due30 += price;
+      if (t === "instalment" && it.by < nextPay) {
+        before += price;
+        list.push(it);
+      }
+    });
+    return {
+      due30: r2(due30),
+      beforePayday: r2(before),
+      free: r2(num(left) - before),
+      list: list,
+      nextPayday: nextPay,
+      oneoffTotal: r2(oneoffs),
+      instalmentTotal: r2(instal),
+      inflowTotal: r2(inflow),
+    };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /*  looking ahead: forecast, cards, next month                        */
+  /* ---------------------------------------------------------------- */
+
+  function daySum(map, from, to) {
+    var t = 0;
+    Object.keys(map || {}).forEach(function (d) {
+      /* a day nets its refunds against its own spending; money in (a card's limit) never goes below zero */
+      if ((!from || d >= from) && (!to || d <= to)) t += Math.max(0, map[d]);
+    });
+    return t;
+  }
+
+  /**
+   * Where each spending envelope ends the month, from today.
+   *   atPace  at the daily pace of the days already gone
+   *   atCap   at the daily cap from today (an envelope without a cap: the even
+   *           pace its money allows over the whole month)
+   * overflowCap / overflowPace: the sum of the negative ends, as a negative number.
+   */
+  function forecast(built, month, today) {
+    var mo = built.byMonth[month];
+    var r = range(month);
+    var total = daysBetween(r.start, r.end) + 1;
+    var elapsed = Math.min(total, Math.max(1, daysBetween(r.start, today) + 1));
+    var daysLeft = Math.max(0, daysBetween(today, r.end) + 1);
+    var items = [];
+    var cap = 0;
+    var pace = 0;
+    if (mo) {
+      built.index.envs.forEach(function (e) {
+        if (e.kind !== "spending" || e.active === "no") return;
+        var o = mo.env[e.id];
+        if (!o) return;
+        var avail = r2(o.carry + o.opening + o.budget + o.moved + o.received);
+        if (avail < 0.005 && o.spent < 0.005 && o.left > -0.005) return;
+        var byDay = (built.spentBy && built.spentBy.env[e.id]) || {};
+        var todaySpent = Math.max(0, byDay[today] || 0);
+        var before = o.spent - todaySpent;
+        var done = elapsed - 1;
+        var perDay = done > 0 ? Math.max(0, before) / done : Math.max(0, o.spent);
+        var capDay = num(e.daily_cap);
+        var hasCap = capDay > 0;
+        var evenDay = Math.max(0, avail) / total;
+        var useCap = hasCap ? capDay : evenDay;
+        var future = Math.max(0, daysLeft - 1);
+        var atPace = r2(o.left - Math.max(0, perDay - todaySpent) - perDay * future);
+        var atCap = r2(o.left - Math.max(0, useCap - todaySpent) - useCap * future);
+        if (daysLeft === 0) {
+          atPace = o.left;
+          atCap = o.left;
+        }
+        if (atPace < 0) pace += atPace;
+        if (atCap < 0) cap += atCap;
+        items.push({ env: e.id, name: e.name, left: o.left, avail: avail, spent: o.spent, spentToday: r2(todaySpent), perDay: r2(perDay), capDay: r2(useCap), hasCap: hasCap, atPace: atPace, atCap: atCap });
+      });
+    }
+    return { month: month, today: today, daysLeft: daysLeft, days: total, elapsed: elapsed, items: items, overflowCap: r2(cap), overflowPace: r2(pace) };
+  }
+
+  /** The last statement cut on or before a date, for a statement day. */
+  function lastCut(today, day) {
+    var y = Number(today.slice(0, 4));
+    var m = Number(today.slice(5, 7));
+    function cutIn(yy, mm) {
+      var last = new Date(yy, mm, 0).getDate();
+      return yy + "-" + pad(mm) + "-" + pad(Math.min(Number(day), last));
+    }
+    var c = cutIn(y, m);
+    if (c <= today) return c;
+    m -= 1;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    }
+    return cutIn(y, m);
+  }
+
+  /**
+   * Credit cards: accounts with type "credit" (limit, statement_day). The
+   * card's fund envelope holds the available credit, so
+   *   owed now = limit - available, taken from the envelope or from the
+   *              account, whichever shows more (spending on other envelopes
+   *              paid with the card counts on the account)
+   *   open     spent on the card since the last statement cut: lands on the next statement
+   *   closed   what is left owed from statements already cut, if unpaid
+   */
+  function cardOwed(built, month, today) {
+    var mo = built.byMonth[month];
+    var ix = built.index;
+    var out = [];
+    if (!mo) return out;
+    ix.accts.forEach(function (a) {
+      if (a.type !== "credit" || a.active === "no") return;
+      var limit = num(a.limit);
+      var day = num(a.statement_day) || num(ix.settings.card_statement_day) || 24;
+      var envs = ix.envs.filter(function (e) {
+        return e.home_acct === a.id && e.kind === "fund";
+      });
+      var envLeft = envs.reduce(function (s, e) {
+        return s + (mo.env[e.id] ? mo.env[e.id].left : 0);
+      }, 0);
+      var ao = mo.acct[a.id] || { left: 0 };
+      var owedEnv = envs.length ? limit - envLeft : 0;
+      var owedAcct = limit - ao.left;
+      var owedNow = Math.max(0, r2(Math.max(owedEnv, owedAcct)));
+      var cut = lastCut(today, day);
+      var byDay = (built.spentBy && built.spentBy.acct[a.id]) || {};
+      var after = Math.max(0, r2(daySum(byDay, addDay(cut, 1), null)));
+      var open = Math.min(owedNow, after);
+      out.push({
+        acct: a.id,
+        name: a.name,
+        limit: limit,
+        statementDay: day,
+        lastCut: cut,
+        nextCut: nextCut(today, day),
+        env: envs.map(function (e) { return e.id; }),
+        available: r2(limit - owedNow),
+        owedNow: owedNow,
+        open: r2(open),
+        closed: r2(owedNow - open),
+      });
+    });
+    return out;
+  }
+
+  function addDay(date, n) {
+    return ymd(new Date(noon(date).getTime() + n * 86400000));
+  }
+
+  function nextCut(today, day) {
+    var c = lastCut(today, day);
+    var y = Number(c.slice(0, 4));
+    var m = Number(c.slice(5, 7)) + 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    var last = new Date(y, m, 0).getDate();
+    return y + "-" + pad(m) + "-" + pad(Math.min(Number(day), last));
+  }
+
+  /**
+   * "Next month starts at -X": what you will already owe when the next month
+   * opens. The realistic figure is the overspend at the daily cap plus what
+   * lands on the card statement; the pace figure uses today's daily pace.
+   * data (optional) adds one-off purchases marked "on card" that fall due
+   * before the month ends, and next month's variable total.
+   */
+  function nextMonthStart(built, month, today, data) {
+    var fc = forecast(built, month, today);
+    var cards = cardOwed(built, month, today);
+    var r = range(month);
+    var card = 0;
+    var cardClosed = 0;
+    cards.forEach(function (c) {
+      card += c.open;
+      cardClosed += c.closed;
+    });
+    var planned = 0;
+    var plannedItems = [];
+    ((data && data.purchases) || []).forEach(function (p) {
+      if (p.del || p.status === "bought" || p.on_card !== "yes") return;
+      if (itemType(p) !== "oneoff") return;
+      if (p.by && p.by > r.end) return;
+      planned += num(p.price);
+      plannedItems.push(p);
+    });
+    card = r2(card + planned);
+    var atCap = r2(fc.overflowCap - card - cardClosed);
+    var atPace = r2(fc.overflowPace - card - cardClosed);
+    var out = {
+      overflowCap: fc.overflowCap,
+      overflowPace: fc.overflowPace,
+      card: card,
+      cardClosed: r2(cardClosed),
+      cardPlanned: r2(planned),
+      plannedItems: plannedItems,
+      cards: cards,
+      startsAtCap: atCap,
+      startsAtPace: atPace,
+      nextVariable: null,
+      nextVariableAfterCap: null,
+      nextVariableAfterPace: null,
+      reducePct: null,
+    };
+    if (data) {
+      var plan = planFor(data, addMonths(month, 1));
+      var ix = built.index;
+      var tot = 0;
+      ix.envs.forEach(function (e) {
+        if (e.kind === "spending" && e.active !== "no") tot += num(plan.budgets[e.id]);
+      });
+      out.nextVariable = r2(tot);
+      out.nextVariableAfterCap = r2(tot + atCap);
+      out.nextVariableAfterPace = r2(tot + atPace);
+      out.reducePct = tot > 0 ? Math.round((-atCap / tot) * 100) : null;
+    }
+    return out;
+  }
+
+  /** Whole months from one month id to another: ("2026-11", "2027-02") -> 3. */
+  function monthsBetween(a, b) {
+    var pa = a.split("-").map(Number);
+    var pb = b.split("-").map(Number);
+    return (pb[0] - pa[0]) * 12 + (pb[1] - pa[1]);
+  }
+
+  /**
+   * Debts and instalments with an end: committed envelopes that have an end
+   * month, and instalment purchases still to pay.
+   * monthsLeft counts the current month, so the last payment month is included.
+   */
+  function endDates(data, month, today) {
+    var ix = index(data);
+    var debts = [];
+    ix.envs.forEach(function (e) {
+      if (e.active === "no" || !e.ends_on) return;
+      var left = monthsBetween(month, e.ends_on) + 1;
+      if (left < 1) return;
+      var monthly = num(e.standard);
+      debts.push({ env: e.id, name: e.name, group: e.group || "", endsOn: e.ends_on, monthsLeft: left, monthly: monthly, remaining: r2(monthly * left) });
+    });
+    debts.sort(function (a, b) {
+      return a.endsOn < b.endsOn ? -1 : a.endsOn > b.endsOn ? 1 : 0;
+    });
+    var instalments = (data.purchases || [])
+      .filter(function (p) {
+        return !p.del && p.status !== "bought" && itemType(p) === "instalment";
+      })
+      .sort(function (a, b) {
+        return String(a.by || "9999").localeCompare(String(b.by || "9999"));
+      })
+      .map(function (p) {
+        return { id: p.id, env: p.env, name: p.name, price: num(p.price), by: p.by || "", days: p.by ? daysBetween(today, p.by) : null };
+      });
+    var last = instalments.filter(function (i) { return i.by; }).slice(-1)[0];
+    return {
+      debts: debts,
+      debtsMonthly: r2(debts.reduce(function (s, d) { return s + d.monthly; }, 0)),
+      instalments: instalments,
+      instalmentTotal: r2(instalments.reduce(function (s, i) { return s + i.price; }, 0)),
+      lastInstalment: last ? last.by : "",
+    };
+  }
+
+  /**
+   * End of month tidy-up: money that spending envelopes will not need moves
+   * to the ones that will run short, and what is left over goes to Remaining.
+   * Never touches funds, bills, an envelope called Car, or one marked no_sweep.
+   * Spare and short use the realistic end figure: at the daily cap if the
+   * envelope has one, otherwise at its own pace.
+   */
+  function sweepPlan(built, month, today) {
+    var fc = forecast(built, month, today);
+    var ix = built.index;
+    var spare = [];
+    var short = [];
+    fc.items.forEach(function (it) {
+      var e = ix.env[it.env];
+      var end = it.hasCap ? it.atCap : it.atPace;
+      if (end < -0.005) short.push({ env: it.env, name: it.name, need: r2(-end) });
+      else {
+        var skip = e.no_sweep === "yes" || /\bcar\b/i.test(e.name || "") || /^car/i.test(e.id || "");
+        var give = Math.floor(end);
+        if (!skip && give >= 1) spare.push({ env: it.env, name: it.name, spare: give });
+      }
+    });
+    spare.sort(function (a, b) { return b.spare - a.spare; });
+    short.sort(function (a, b) { return b.need - a.need; });
+    var moves = [];
+    var pool = spare.map(function (s) { return { env: s.env, name: s.name, left: s.spare }; });
+    short.forEach(function (sh) {
+      var need = sh.need;
+      pool.forEach(function (p) {
+        if (need < 0.005 || p.left < 1) return;
+        var amt = Math.min(p.left, Math.ceil(need));
+        amt = Math.min(amt, p.left);
+        moves.push({ from: p.env, fromName: p.name, to: sh.env, toName: sh.name, amount: amt, kind: "cover" });
+        p.left -= amt;
+        need = r2(need - amt);
+      });
+      sh.covered = r2(sh.need - need);
+    });
+    var rem = ix.remaining ? ix.env[ix.remaining] : null;
+    if (rem) {
+      pool.forEach(function (p) {
+        if (p.left >= 1) moves.push({ from: p.env, fromName: p.name, to: rem.id, toName: rem.name, amount: p.left, kind: "sweep" });
+      });
+    }
+    return { spare: spare, short: short, moves: moves, daysLeft: fc.daysLeft };
   }
 
   var Calc = {
@@ -708,6 +1128,16 @@
     subsMonthly: subsMonthly,
     transferSheet: transferSheet,
     purchasePlan: purchasePlan,
+    purchaseSummary: purchaseSummary,
+    itemType: itemType,
+    forecast: forecast,
+    cardOwed: cardOwed,
+    lastCut: lastCut,
+    nextMonthStart: nextMonthStart,
+    monthsBetween: monthsBetween,
+    endDates: endDates,
+    sweepPlan: sweepPlan,
+    addDay: addDay,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = Calc;

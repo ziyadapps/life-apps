@@ -111,8 +111,8 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 4px 12px;
+  min-height: 44px;
+  padding: 4px 14px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
@@ -273,7 +273,7 @@ textarea {
 }
 
 .btn-quiet {
-  min-height: 36px;
+  min-height: 44px;
   padding: 0 10px;
   border-color: transparent;
   background: transparent;

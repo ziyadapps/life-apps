@@ -101,9 +101,29 @@
     found.sort(function (a, b) { return a.at - b.at; });
     for (var i = 0; i < found.length; i++) {
       var before = t.slice(Math.max(0, found[i].at - 10), found[i].at);
-      if (/رصيد/.test(before)) continue;
+      if (/رصيد|balance|bal\b|avail/i.test(before)) continue;
+      /* "Card 1234 SAR 45.00": the 4 digits after a card word are the card, not the amount */
+      if (/(card|acct|account|بطاقة|البطاقة|حساب|الحساب|ending|\*)\s*:?\s*\**$/i.test(before) && /^\d{4}$/.test(found[i].v)) continue;
       return toNumber(found[i].v);
     }
+    return null;
+  }
+
+  var FOREIGN = "USD|EUR|GBP|AED|KWD|BHD|QAR|OMR|EGP|JOD|TRY|INR|PKR|CAD|AUD|CHF|JPY|CNY|SEK|NOK|DKK|MYR|SGD|THB|دولار|يورو|جنيه استرليني|درهم|دينار";
+
+  function cur(w) {
+    var map = { "دولار": "USD", "يورو": "EUR", "درهم": "AED", "دينار": "KWD" };
+    return map[w] || String(w).toUpperCase();
+  }
+
+  /** An amount in another currency: { amount, currency }, or null. A "$" counts as USD. */
+  function foreignOf(t) {
+    var m = t.match(new RegExp("(?:^|[^A-Za-z])(" + FOREIGN + ")\\s*:?\\s*" + NUM, "i")) || null;
+    if (m) return { currency: cur(m[1]), amount: toNumber(m[2]) };
+    m = t.match(new RegExp(NUM + "\\s*(" + FOREIGN + ")(?![A-Za-z])", "i"));
+    if (m) return { currency: cur(m[2]), amount: toNumber(m[1]) };
+    m = t.match(new RegExp("\\$\\s*" + NUM));
+    if (m) return { currency: "USD", amount: toNumber(m[1]) };
     return null;
   }
 
@@ -120,7 +140,7 @@
   function numbersOf(t) {
     var out = { from: [], to: [] };
     /* a label only counts as a whole word: the ل at the end of ابل is not "to" */
-    var re = /(^|[^\p{L}])(بطاقة|البطاقة|عبر|من|حساب|الحساب|آيبان|ايبان|mada|Mada|مدى|ابل|باي|الى|إلى|لـ|ل)[ \t]*[:\-،,]?[ \t]*ـ?[ \t]*\**[ \t]*(\d{4})(?!\d)/gu;
+    var re = /(^|[^\p{L}])(بطاقة|البطاقة|عبر|من|حساب|الحساب|آيبان|ايبان|mada|Mada|مدى|ابل|باي|الى|إلى|لـ|ل|card|Card|CARD|acct|Acct|account|Account|ending|Ending|card ending|Card ending)[ \t]*[:\-،,]?[ \t]*ـ?[ \t]*\**[ \t]*(\d{4})(?!\d)/gu;
     var m;
     while ((m = re.exec(t))) {
       var to = /^(الى|إلى|لـ|ل)$/.test(m[2]);
@@ -143,7 +163,10 @@
     }
     /* all on one line: "... لدى durat 2026-10-24" */
     var one = t.replace(/\n/g, " ").match(/(?:لدى|لـ|من)\s*:?\s*\**\.*\s*([A-Za-z][A-Za-z0-9 .&'-]*?)\s*(?=\d{1,4}[-\/:]|في\s|$)/);
-    return one ? one[1].trim() : "";
+    if (one) return one[1].trim();
+    /* English: "... at JARIR on 2026-12-05", "... at Starbucks" */
+    var en = t.replace(/\n/g, " ").match(/\b(?:at|merchant:?)\s+([A-Za-z][A-Za-z0-9 .&'-]*?)(?=\s+(?:on|at|from|using|via|ref|card|avail|balance|online)\b|\s+\d{1,4}[-\/:]|[.,;](?=\s|$)|$)/i);
+    return en ? en[1].trim() : "";
   }
 
   function billerOf(t) {
@@ -195,7 +218,10 @@
 
   function typeOf(t) {
     if (/تم دخولك|رمز التحقق|رمز الدخول لمرة|كلمة المرور|تمت (ا|إ)ضافة المستفيد|OTP/i.test(t)) return "ignore";
-    if (/رواتب|راتب/.test(t)) return "salary";
+    /* a declined attempt moved no money; a reversal gives money back */
+    if (/رفض|مرفوض|declined|rejected|not approved/i.test(t)) return "declined";
+    if (/عكس|reversal|reversed/i.test(t)) return "reversal";
+    if (/رواتب|راتب|\bsalary\b/i.test(t)) return "salary";
     if (/حوالة بين حساباتك/.test(t)) return "own_transfer";
     if (/سداد فاتورة/.test(t)) return "bill";
     if (/بطاقة\s*(فيزا|ائتمانية|ماستركارد)?\s*:?\s*سداد/.test(t)) return "card_payment";
@@ -204,7 +230,8 @@
     if (/(ا|إ)ضافة\s*(ال)?(ا|أ)موال/.test(t)) return "topup";
     if (/استرداد|مرتجع|refund/i.test(t)) return "refund";
     if (/سحب/.test(t)) return "withdrawal";
-    if (/شراء|دفع/.test(t)) return /انترنت|إنترنت|internet|online/i.test(t) ? "online" : "purchase";
+    if (/withdrawal|atm cash/i.test(t)) return "withdrawal";
+    if (/شراء|دفع|\bpurchase\b|\bpos\b|\bspent\b|\bpaid\b/i.test(t)) return /انترنت|إنترنت|internet|online|e-?commerce/i.test(t) ? "online" : "purchase";
     return "unknown";
   }
 
@@ -215,9 +242,11 @@
     var type = typeOf(t);
     var nums = numbersOf(t);
     var time = (t.match(/(\d{1,2}):(\d{2})/) || [])[0] || "";
+    var foreign = foreignOf(t);
     var out = {
       bank: bank,
       type: type,
+      foreign: foreign,
       amount: amountOf(t),
       balance: balanceOf(t),
       date: dateOf(t, arrived),
@@ -334,6 +363,13 @@
 
     if (p.type === "ignore") return { status: "ignored", why: "notice" };
     if (p.type === "salary") return { status: "ignored", why: "salary" };
+    /* a declined purchase never happened: nothing to log */
+    if (p.type === "declined") return { status: "ignored", why: "declined", note: "Declined by the bank" + (p.merchant ? " at " + p.merchant : "") };
+    /* money in another currency: the riyal amount is not in the message, so it waits for a look */
+    if (p.foreign && !(amount > 0) && p.type !== "unknown" && date) {
+      var fsrc = p.from[0] ? accountByNumber(accounts, p.from[0]) : null;
+      return { status: "review", reason: "foreign", currency: p.foreign.currency, foreign: p.foreign.amount, what: p.merchant || "", acct: fsrc ? fsrc.id : "", key: memoryKey("merchant", fsrc ? fsrc.id : "", p.merchant) };
+    }
     if (p.type === "unknown" || !(amount > 0) || !date) return { status: "unread" };
 
     var fromNum = p.from[0] || "";
@@ -343,8 +379,9 @@
     var src = fromNum ? accountByNumber(accounts, fromNum) : null;
     var dst = toNum ? accountByNumber(accounts, toNum) : null;
     /* messages from a wallet with no number belong to that wallet */
+    var refundLike = p.type === "refund" || p.type === "reversal";
     var walletAcct = accountByName(accounts, p.bank);
-    if (!src && !fromNum && (p.type === "purchase" || p.type === "online" || p.type === "refund" || p.type === "withdrawal")) src = walletAcct;
+    if (!src && !fromNum && (p.type === "purchase" || p.type === "online" || refundLike || p.type === "withdrawal")) src = walletAcct;
     if (!dst && !toNum && (p.type === "topup" || p.type === "transfer_in")) dst = walletAcct;
     if (!dst && p.type === "transfer_out" && !toNum && walletAcct) dst = null;
     /* SNB's own account is not in its transfer messages: one account at the sending bank */
@@ -419,14 +456,15 @@
       case "purchase":
       case "online":
       case "withdrawal":
+      case "reversal":
       case "refund": {
         if (srcIgnored) return { status: "ignored", why: "untracked" };
         if (!src) return fromNum ? link(fromNum) : { status: "review", reason: "link-bank", bank: p.bank };
         /* paying a wallet of yours with a card is a move, not spending */
-        if (p.type !== "refund" && WALLETS.test(p.merchant)) {
+        if (!refundLike && WALLETS.test(p.merchant)) {
           return moveOrReview(src, accountByName(accounts, p.merchant.split(" ")[0]));
         }
-        var dir = p.type === "refund" ? "income" : "spend";
+        var dir = refundLike ? "income" : "spend";
         var held = envs.filter(function (x) { return x.home_acct === src.id && x.kind !== "remaining" && x.active !== "no"; });
         var heldIds = held.map(function (x) { return x.id; });
 

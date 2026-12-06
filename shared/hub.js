@@ -198,15 +198,28 @@
     return Object.keys(this.outbox).length;
   };
 
-  /** Adds a row, or changes the fields given on an existing one. */
-  Hub.prototype.put = function (table, row) {
+  /**
+   * Applies one change to the local copy and queues it for the hub. The
+   * outbox remembers which fields this device really changed, so the hub
+   * overwrites only those and never undoes what another device wrote to
+   * other fields of the same row.
+   */
+  Hub.prototype.stage = function (table, row) {
     var t = (this.tables[table] = this.tables[table] || {});
     var id = row.id || newId();
-    var merged = copy(t[id]);
+    var before = t[id];
+    var merged = copy(before);
+    var changed = [];
+    function set(k, v) {
+      if (!before || String(before[k] === undefined || before[k] === null ? "" : before[k]) !== String(v === undefined || v === null ? "" : v)) {
+        if (changed.indexOf(k) < 0) changed.push(k);
+      }
+      merged[k] = v;
+    }
     /* writing to a row that was deleted brings it back, unless this write deletes it */
-    if (merged.del && !Object.prototype.hasOwnProperty.call(row, "del")) merged.del = "";
+    if (merged.del && !Object.prototype.hasOwnProperty.call(row, "del")) set("del", "");
     Object.keys(row).forEach(function (k) {
-      if (k !== "ts") merged[k] = row[k];
+      if (k !== "ts" && k !== "id") set(k, row[k]);
     });
     merged.id = id;
     if (merged.del === undefined) merged.del = "";
@@ -215,7 +228,27 @@
     this.rev++;
     var sent = copy(merged);
     delete sent.ts;
-    this.outbox[table + "/" + id] = { table: table, row: sent, rev: this.rev };
+    var key = table + "/" + id;
+    var prev = this.outbox[key];
+    var item = { table: table, row: sent, rev: this.rev };
+    if (!before) {
+      /* a new row goes up whole */
+      item.changed = Object.keys(sent).filter(function (k) { return k !== "id"; });
+    } else if (prev && !prev.changed) {
+      /* an older queued change that carries no field list stays a whole row */
+    } else {
+      item.changed = (prev && prev.changed ? prev.changed : []).slice();
+      changed.forEach(function (k) {
+        if (item.changed.indexOf(k) < 0) item.changed.push(k);
+      });
+    }
+    this.outbox[key] = item;
+    return merged;
+  };
+
+  /** Adds a row, or changes the fields given on an existing one. */
+  Hub.prototype.put = function (table, row) {
+    var merged = this.stage(table, row);
     this.save();
     this.emit();
     this.soon();
@@ -228,24 +261,8 @@
    */
   Hub.prototype.putMany = function (items) {
     var self = this;
-    var out = [];
-    items.forEach(function (it) {
-      var t = (self.tables[it.table] = self.tables[it.table] || {});
-      var id = it.row.id || newId();
-      var merged = copy(t[id]);
-      if (merged.del && !Object.prototype.hasOwnProperty.call(it.row, "del")) merged.del = "";
-      Object.keys(it.row).forEach(function (k) {
-        if (k !== "ts") merged[k] = it.row[k];
-      });
-      merged.id = id;
-      if (merged.del === undefined) merged.del = "";
-      if (merged.ts === undefined) merged.ts = "";
-      t[id] = merged;
-      self.rev++;
-      var sent = copy(merged);
-      delete sent.ts;
-      self.outbox[it.table + "/" + id] = { table: it.table, row: sent, rev: self.rev };
-      out.push(merged);
+    var out = items.map(function (it) {
+      return self.stage(it.table, it.row);
     });
     if (!items.length) return out;
     this.save();
@@ -321,7 +338,10 @@
       return { key: k, rev: self.outbox[k].rev };
     });
     var rows = chunk.map(function (k) {
-      return { table: self.outbox[k].table, row: self.outbox[k].row };
+      var it = { table: self.outbox[k].table, row: self.outbox[k].row };
+      /* which fields this device changed; an old queued row without a list is sent whole */
+      if (self.outbox[k].changed) it.changed = self.outbox[k].changed;
+      return it;
     });
     return call(config, { action: "push", app: this.app, rows: rows }).then(function (res) {
       sent.forEach(function (s) {

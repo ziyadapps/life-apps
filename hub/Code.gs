@@ -25,7 +25,7 @@
 
 /* Bump this whenever you paste in a new copy. Apps read it back from the
    published address, which proves the address serves the code you saved. */
-const VERSION = "2026-11-05a";
+const VERSION = "2026-12-06a";
 
 const TZ = "Asia/Riyadh";
 const APPS_FOLDER = "Life apps";
@@ -44,6 +44,9 @@ const HUB_TABS = {
 };
 
 const FIXED_COLS = ["id", "ts", "del"];
+/* read-only tabs the hub builds itself: apps never write them and never pull them */
+const CLEAN_SUFFIX = "_clean";
+const CLEAN_APP = "budget";
 const README_TAB = "README";
 
 /* ------------------------------------------------------------------ */
@@ -100,6 +103,7 @@ function onOpen() {
     .addItem("Export the Emby library", "menuExportEmby")
     .addSeparator()
     .addItem("Run the check", "menuHealth")
+    .addItem("Rebuild payments_clean (Budget)", "menuPaymentsClean")
     .addItem("Back up now", "dailyBackup")
     .addItem("Set up or repair", "setUp")
     .addToUi();
@@ -130,6 +134,7 @@ function doPost(e) {
     if (action === "pull") return reply_(pull_(key, req));
     if (action === "push") return reply_(push_(key, req));
     if (action === "health") return reply_(health_());
+    if (action === "payments_clean") return reply_(paymentsCleanAction_(key, req));
     if (action === "emby") {
       allowedApp_(key, "watchlist");
       return reply_(emby_(req));
@@ -428,7 +433,7 @@ function pullAll_(app, since) {
     let cursor = since;
     ss.getSheets().forEach(function (sh) {
       const name = sh.getName();
-      if (name === README_TAB) return;
+      if (name === README_TAB || name.slice(-CLEAN_SUFFIX.length) === CLEAN_SUFFIX) return;
       const t = readTable_(sh);
       out[name] = [];
       t.rows.forEach(function (r) {
@@ -540,6 +545,7 @@ function writeRows_(app, items, insertOnly) {
       if (!/^[a-z][a-z0-9_]{0,30}$/.test(table)) {
         throw fail_("\"" + table + "\" is not a valid table name.");
       }
+      if (table.slice(-CLEAN_SUFFIX.length) === CLEAN_SUFFIX) throw fail_("\"" + table + "\" is built by the hub and cannot be written.");
       const row = it && it.row;
       if (!row || typeof row !== "object") throw fail_("A row is missing in table " + table + ".");
       const id = String(row.id || "");
@@ -547,21 +553,40 @@ function writeRows_(app, items, insertOnly) {
         throw fail_("Row id \"" + id + "\" in table " + table + " is not valid.");
       }
       /* the same id twice in one push: merge them, the later fields winning */
-      const t = (byTable[table] = byTable[table] || { order: [], byId: {} });
+      const t = (byTable[table] = byTable[table] || { order: [], byId: {}, changed: {} });
       if (!t.byId[id]) {
         t.byId[id] = {};
         t.order.push(id);
+        t.changed[id] = Array.isArray(it.changed) ? [] : null;
       }
       Object.keys(row).forEach(function (k) {
         t.byId[id][k] = row[k];
       });
+      /* field-level merge: an app that lists the fields it changed overwrites only those.
+         Any copy of the row without a list (an older app) makes it a whole-row write. */
+      if (Array.isArray(it.changed)) {
+        if (t.changed[id]) {
+          it.changed.forEach(function (k) {
+            if (t.changed[id].indexOf(String(k)) < 0) t.changed[id].push(String(k));
+          });
+        }
+      } else t.changed[id] = null;
     });
 
     let written = 0;
     Object.keys(byTable).forEach(function (table) {
       const sh = ensureTable_(ss, table);
+      const known = idSet_(sh);
       const rows = byTable[table].order.map(function (id) {
-        return byTable[table].byId[id];
+        const full = byTable[table].byId[id];
+        const list = byTable[table].changed[id];
+        /* a row the sheet already has, with a field list: keep only those fields */
+        if (!list || !known[id] || insertOnly) return full;
+        const part = { id: id };
+        list.forEach(function (k) {
+          if (k !== "id" && k !== "ts" && Object.prototype.hasOwnProperty.call(full, k)) part[k] = full[k];
+        });
+        return part;
       });
       addColumns_(sh, rows);
       const t = readTable_(sh);
@@ -611,10 +636,91 @@ function writeRows_(app, items, insertOnly) {
       }
     });
     if (written) markWrite_(app, ts);
+    if (written && app === CLEAN_APP && byTable.payments) {
+      try {
+        rebuildPaymentsClean_(ss);
+      } catch (err) {
+        log_("payments_clean", "failed: " + err.message);
+      }
+    }
     return { ts: ts, written: written };
   } finally {
     lock.releaseLock();
   }
+}
+
+/** The ids already in a table, as { id: true }. */
+function idSet_(sh) {
+  const out = {};
+  const last = sh.getLastRow();
+  if (last < 2) return out;
+  sh.getRange(2, 1, last - 1, 1).getValues().forEach(function (v) {
+    if (v[0] !== "" && v[0] !== null) out[String(v[0])] = true;
+  });
+  return out;
+}
+
+/**
+ * payments_clean: a read-only copy of the payments that are not deleted,
+ * newest first, rebuilt whenever payments are pushed. Look at it, filter it,
+ * chart it; changes made in this tab are lost the next time it is rebuilt,
+ * and the apps never read it.
+ */
+function rebuildPaymentsClean_(ss) {
+  const src = ss.getSheetByName("payments");
+  if (!src) return 0;
+  const t = readTable_(src);
+  const cols = t.header.filter(function (c) { return c && c !== "ts" && c !== "del"; });
+  const live = t.rows.filter(function (r) { return !r.del; });
+  const day = function (r) { return String(r.date || String(r.ts || "").slice(0, 10)); };
+  live.sort(function (a, b) {
+    const da = day(a);
+    const db = day(b);
+    if (da !== db) return da < db ? 1 : -1;
+    return String(b.ts || "") < String(a.ts || "") ? -1 : 1;
+  });
+  let sh = ss.getSheetByName("payments_clean");
+  if (!sh) sh = ss.insertSheet("payments_clean");
+  sh.clearContents();
+  const values = [cols].concat(live.map(function (r) {
+    return cols.map(function (c) { return cell_(r[c], t.types[c]); });
+  }));
+  const rows = Math.max(values.length, 1);
+  if (sh.getMaxRows() < rows) sh.insertRowsAfter(sh.getMaxRows(), rows - sh.getMaxRows());
+  if (sh.getMaxColumns() < cols.length) sh.insertColumnsAfter(sh.getMaxColumns(), cols.length - sh.getMaxColumns());
+  const fmt = cols.map(function (c) { return t.types[c] === "num" ? "0.00" : "@"; });
+  const range = sh.getRange(1, 1, rows, cols.length);
+  range.setNumberFormats(values.map(function () { return fmt; }));
+  range.setValues(values);
+  sh.getRange(1, 1, 1, cols.length).setFontWeight("bold");
+  sh.setFrozenRows(1);
+  return live.length;
+}
+
+/** The app's request: rebuild payments_clean now. Budget only. */
+function paymentsCleanAction_(key, req) {
+  const app = appName_(req);
+  allowedApp_(key, app);
+  if (app !== CLEAN_APP) throw fail_("payments_clean is built for " + CLEAN_APP + " only.");
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    return { ok: true, app: app, rows: rebuildPaymentsClean_(appSheet_(app)) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function menuPaymentsClean() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let n = 0;
+  try {
+    n = rebuildPaymentsClean_(appSheet_(CLEAN_APP));
+  } finally {
+    lock.releaseLock();
+  }
+  SpreadsheetApp.getUi().alert("payments_clean rebuilt", n + " payments listed, newest first.", SpreadsheetApp.getUi().ButtonSet.OK);
 }
 
 /** Makes a table's tab, with id, ts and del as its first three columns. */
