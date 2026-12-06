@@ -6,7 +6,7 @@ Do these in order. Nothing in the app breaks if you skip step 1: the new screens
 
 1. Open the "Life apps hub" Google Sheet, then Extensions, then Apps Script.
 2. Open Code.gs. Select all and delete.
-3. Open hub/Code.gs from the repo (branch budget-v3 until it is merged), copy everything and paste it in.
+3. Open hub/Code.gs from the repo, copy everything and paste it in.
 4. Tap Save.
 5. Tap Deploy, then Manage deployments, then the pencil.
 6. Under Version choose "New version", then Deploy. The address stays the same.
