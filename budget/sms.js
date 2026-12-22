@@ -442,11 +442,16 @@
       case "bill": {
         if (fromNum && !src && !srcIgnored) return link(fromNum);
         var onCard = src && src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+        var noGuess = fromCardCycle(ctx, src, month);
         var be = memory[memoryKey("biller", "", p.biller)];
         var e = be ? envs.filter(function (x) { return x.id === be; })[0] : billerEnv(p.biller, envs);
         if (onCard) {
           var posted = e && (ctx.payments || []).filter(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; })[0];
           if (posted) return { status: "update", ref: posted.id, amount: amount, was: Number(posted.amount), env: e.id, fix: { acct: src.id } };
+          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        }
+        /* from the first Visa cycle no card charge is placed by who billed it; a bill already posted is still matched */
+        if (noGuess && !(e && (ctx.payments || []).some(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; }))) {
           return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
         }
         if (!e) return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("biller", "", p.biller), what: p.biller };
@@ -474,14 +479,15 @@
         var held = envs.filter(function (x) { return x.home_acct === src.id && x.kind !== "remaining" && x.active !== "no"; });
         var heldIds = held.map(function (x) { return x.id; });
 
-        /* from the first Visa cycle a card charge is never placed by its shop: it waits in Not sorted */
+        /* card: a charge once shares run. noGuess: from the first Visa cycle on, shares or not, its shop never places it */
         var card = src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+        var noGuess = fromCardCycle(ctx, src, month);
 
         /* a subscription on the list */
         if (dir === "spend") {
           var sub = matchSub(p.merchant, ctx.subs || [], memory);
           /* on the card it has to be about the listed price too, so another purchase from the same shop is not taken for it */
-          if (sub && card && Math.abs(amount - Number(sub.amount)) > Math.max(1, Number(sub.amount) * 0.05)) sub = null;
+          if (sub && noGuess && Math.abs(amount - Number(sub.amount)) > Math.max(1, Number(sub.amount) * 0.05)) sub = null;
           if (sub) {
             /* the whole envelope was paid in one go this month, before the list existed */
             var bulk = Calc.billId(month, sub.env);
@@ -516,7 +522,7 @@
         }
 
         /* learned before */
-        var mem = card ? null : memory[memoryKey("merchant", src.id, p.merchant)];
+        var mem = noGuess ? null : memory[memoryKey("merchant", src.id, p.merchant)];
         if (mem && envs.some(function (x) { return x.id === mem; })) {
           return { status: "post", payment: payment(sms, src, mem, dir === "income" ? -amount : amount, date, p.merchant, dir) };
         }
@@ -532,6 +538,10 @@
       }
     }
     return { status: "unread" };
+  }
+
+  function fromCardCycle(ctx, src, month) {
+    return !!(src && ctx.card && src.id === ctx.card && ctx.visaFrom && month >= ctx.visaFrom);
   }
 
   /* something posted on the card that the bank says was paid from another account */

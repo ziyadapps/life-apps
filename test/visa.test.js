@@ -226,7 +226,10 @@ test("closing day: a charge after the payment, on or before the 25th, is shown w
   charge(d, "2026-12-25", 36, "mine");
   charge(d, "2026-12-26", 24, "mine");
   var c = C.visaClosing(d, C.build(d, "2026-12-27"), "2027-01");
-  assert.deepStrictEqual(c, { amount: 36, cut: "2026-12-25", due: "2027-01-25" });
+  /* 420 of December's bill is still unpaid, plus the 36 of the 25th; the 26th is on the next statement */
+  assert.deepStrictEqual(c, { amount: 456, cut: "2026-12-25", due: "2027-01-25", after: false });
+  extra(d, "2026-12-27", 420);
+  assert.deepStrictEqual(C.visaClosing(d, C.build(d, "2026-12-27"), "2027-01"), { amount: 36, cut: "2026-12-25", due: "2027-01-25", after: true });
 });
 
 test("this cycle only does not leak; from now on does not rewrite earlier cycles; never above the budget", function () {
@@ -316,7 +319,7 @@ test("no share set: January behaves exactly as before", function () {
 /* ---- bank messages ------------------------------------------------ */
 
 function ctx(d, more) {
-  return Object.assign({ accounts: d.accounts, envs: d.envelopes, payments: d.payments, subs: d.subs, card: "visa", cardEnv: "visa", visaOn: function (m) { return C.visaOn(d, m); }, memory: {}, ignore: [], others: [], trips: [] }, more || {});
+  return Object.assign({ accounts: d.accounts, envs: d.envelopes, payments: d.payments, subs: d.subs, card: "visa", cardEnv: "visa", visaFrom: C.VISA_FROM, visaOn: function (m) { return C.visaOn(d, m); }, memory: {}, ignore: [], others: [], trips: [] }, more || {});
 }
 function buy(amount, merchant, date, type, card) {
   return { type: type || "purchase", amount: amount, date: date, merchant: merchant, from: [card || "9999"], to: [], bank: "rajhi" };
@@ -327,7 +330,7 @@ test("a remembered shop never places a Visa charge once shares run", function ()
   var mem = {};
   mem[Sms.memoryKey("merchant", "visa", "Keeta")] = "dining";
   var r = Sms.decide({ id: "a" }, buy(24, "Keeta", "2026-12-27"), ctx(d, { memory: mem }));
-  assert.strictEqual(r.payment.env, "dining", "no shares: as today");
+  assert.strictEqual(r.payment.env, "visa", "no share yet: still not by its shop");
   share(d, "mine", 60, "2027-01");
   r = Sms.decide({ id: "a" }, buy(24, "Keeta", "2026-12-27"), ctx(d, { memory: mem }));
   assert.strictEqual(r.payment.env, "visa");
@@ -362,6 +365,114 @@ test("a fill-up or a Household trip paid by Visa is one payment on the card", fu
   var trip = { id: "t1", status: "done", total: 33, date: "2026-12-27", env: "dining", budget: "posted", budget_ref: "trip-t1" };
   r = Sms.decide({ id: "b" }, buy(33, "Panda", "2026-12-27"), ctx(d, { trips: [trip] }));
   assert.deepStrictEqual([r.status, r.ref, r.fix], ["match", "trip-t1", { acct: "visa" }]);
+});
+
+/* fix round 1 */
+function extra(d, date, amount) {
+  d.moves.push({ id: "x" + ++n, date: date, from_env: "rent", from_acct: "save", to_env: "visa", to_acct: "visa", amount: amount });
+}
+/* January paid in full on payday: shares ticked and December's bill topped up */
+function paidJanuary() {
+  var d = books();
+  share(d, "mine", 780, "2027-01");
+  payday(d, "2027-01", "2026-12-24");
+  extra(d, "2026-12-24", 420);
+  return d;
+}
+function ahead(d, date) {
+  var b = C.build(d, date), m = C.monthOf(date);
+  return C.visaAhead(d, b, m);
+}
+
+test("fix 2: after the bill is paid a charge inside its share asks for nothing; the next payday covers it", function () {
+  var d = paidJanuary();
+  charge(d, "2026-12-28", 120, "mine");
+  var a = ahead(d, "2026-12-28");
+  near(a.cover, 0, "nothing to add now");
+  near(a.next, 120, "next payday covers it");
+  charge(d, "2026-12-29", 30, "no");
+  near(ahead(d, "2026-12-29").cover, 30, "outside the envelopes");
+  charge(d, "2026-12-30", 700, "mine");
+  near(ahead(d, "2026-12-30").cover, 70, "over the share, plus outside");
+  extra(d, "2026-12-30", 70);
+  near(ahead(d, "2026-12-30").cover, 0, "added as extra: not asked twice");
+});
+
+test("fix 3: the closing statement shows what is still unpaid, however it was paid, and never comes back", function () {
+  var d = books();
+  share(d, "mine", 780, "2027-01");
+  /* part payment made after the closing day, no payday move before it */
+  extra(d, "2026-12-26", 500);
+  var c = C.visaClosing(d, C.build(d, "2026-12-27"), "2027-01");
+  assert.ok(c, "notice after a part payment on the 26th");
+  near(c.amount, 700);
+  assert.strictEqual(c.due, "2027-01-25");
+  assert.strictEqual(c.after, false, "old bill, not charges after a payment");
+  /* more of the old bill unpaid than what was charged after paying */
+  d = books();
+  share(d, "mine", 780, "2027-01");
+  payday(d, "2027-01", "2026-12-24");
+  charge(d, "2026-12-25", 36, "mine");
+  charge(d, "2026-12-26", 24, "mine");
+  near(C.visaClosing(d, C.build(d, "2026-12-27"), "2027-01").amount, 1200 - 780 + 36, "old and new, not the next statement's");
+  extra(d, "2026-12-27", 1200 - 780 + 36);
+  assert.strictEqual(C.visaClosing(d, C.build(d, "2026-12-27"), "2027-01"), null, "paid");
+  charge(d, "2027-01-07", 500, "mine");
+  assert.strictEqual(C.visaClosing(d, C.build(d, "2027-01-08"), "2027-01"), null, "stays gone");
+});
+
+test("fix 7: a bill paid by Visa without a share keeps its money for the card, not spare, not taken twice", function () {
+  var d = paidJanuary();
+  var base = env(d, "2027-01-20", "remaining").left;
+  charge(d, "2026-12-28", 150, "phone");
+  var o = env(d, "2027-01-20", "phone");
+  figures(o, 0, 30, "Phone in January");
+  assert.strictEqual(C.visaList(d, C.build(d, "2027-01-20"), "2027-01").total, 0, "not asked for mid cycle");
+  near(ahead(d, "2027-01-20").next, 150);
+  open(d, "2027-02");
+  var b = C.build(d, "2027-01-25");
+  near(b.byMonth["2027-02"].env.remaining.left - b.byMonth["2027-02"].env.remaining.budget, base + 30, "only the unspent 30 goes to Remaining");
+  var v = C.visaList(d, b, "2027-02");
+  near(v.rows.filter(function (r) { return r.env === "phone"; })[0].amount, 150, "on the next payday list");
+  payday(d, "2027-02", "2027-01-25");
+  o = env(d, "2027-01-25", "phone");
+  near(C.leftOf(o), 180, "February's budget is whole");
+  near(C.build(d, "2027-01-25").byMonth["2027-02"].totals.gap, 0);
+});
+
+test("fix 10: from January a card charge is never placed by its shop, even before the first share", function () {
+  var d = books();
+  d.subs = [{ id: "m1", env: "subs", name: "Music", amount: 15, day: 28, every: "month", merchant: "Spotify" }];
+  var mem = {};
+  mem[Sms.memoryKey("merchant", "visa", "Keeta")] = "dining";
+  mem[Sms.memoryKey("biller", "", "Telco")] = "phone";
+  var r = Sms.decide({ id: "a" }, buy(48, "Keeta", "2026-12-28"), ctx(d, { memory: mem }));
+  assert.strictEqual(r.payment.env, "visa");
+  r = Sms.decide({ id: "b" }, buy(240, "Spotify", "2026-12-28"), ctx(d, { memory: mem }));
+  assert.strictEqual(r.payment.env, "visa", "same shop, another price");
+  r = Sms.decide({ id: "c" }, buy(15, "Spotify", "2026-12-28"), ctx(d, { memory: mem }));
+  assert.strictEqual(r.payment.env, "subs", "the listed subscription is still placed");
+  var bill = buy(150, "", "2026-12-28", "bill");
+  bill.biller = "Telco";
+  r = Sms.decide({ id: "d" }, bill, ctx(d, { memory: mem }));
+  assert.strictEqual(r.payment.env, "visa", "a bill message is not placed either");
+  r = Sms.decide({ id: "e" }, buy(48, "Keeta", "2026-12-20"), ctx(d, { memory: mem }));
+  assert.strictEqual(r.payment.env, "dining", "December as before");
+});
+
+test("fix 16: what was not sent last month is sent first and named", function () {
+  var d = books();
+  share(d, "mine", 780, "2027-01");
+  share(d, "dining", "all", "2027-01");
+  payday(d, "2027-01", "2026-12-24"); /* the card owes 1200: 180 of Eating Out stays */
+  charge(d, "2027-01-05", 300, "mine");
+  open(d, "2027-02");
+  var v = C.visaList(d, C.build(d, "2027-01-25"), "2027-02");
+  var dining = v.rows.filter(function (r) { return r.env === "dining"; })[0];
+  near(dining.unsent, 180);
+  near(dining.amount, 180, "the 180 first");
+  near(v.total, 300);
+  near(v.rows.reduce(function (s, r) { return s + r.unsent; }, 0), 180);
 });
 
 T.run("visa.test.js");

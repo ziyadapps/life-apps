@@ -826,4 +826,9 @@ textarea.field-input {
 .two-hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .two-hero .hero-value { font-size: 28px; }
 .charge .chip { min-height: 44px; }
-.charge summary { padding: 12px 0; }
+.charge summary { min-height: 44px; box-sizing: border-box; padding: 14px 0; }
+.ask { margin: 8px 0; padding: 0 0 10px; border-bottom: 1px solid var(--line); }
+.folded summary { min-height: 44px; box-sizing: border-box; padding: 12px 4px; }
+#share-list .amt.muted { color: var(--muted); }
+.undo { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 11; display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 32px); padding: 4px 6px 4px 14px; border-radius: 12px; background: var(--ink); color: var(--ground); font-size: 14px; }
+.undo .btn { min-height: 44px; min-width: 64px; color: inherit; font-weight: 700; text-decoration: underline; }

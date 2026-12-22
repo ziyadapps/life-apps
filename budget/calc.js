@@ -468,6 +468,7 @@
     var byMonth = {};
     var visaLeft = {};
     var visaHeld = {};
+    var visaKept = {};
     var envCarry = {};
     var acctCarry = {};
     months.forEach(function (month) {
@@ -565,12 +566,19 @@
             carry = r2(carry + pay);
             held = r2(held + pay);
           }
+          /* reserved last month and not moved: a kept bill was never on a list, so it does not count */
+          var unsent = Math.max(0, r2((visaHeld[e.id] || 0) - (visaKept[e.id] || 0)));
           var left = r2(carry + share - used);
+          /* a bill paid by card beyond its share: its own account money stays for the card, listed next payday */
+          var kept = 0;
+          if (e.kind === "bill" && left < 0) kept = r2(Math.max(0, Math.min(-left, o.left - Math.max(0, held))));
+          left = r2(left + kept);
           visaLeft[e.id] = left;
-          visaHeld[e.id] = held;
+          visaHeld[e.id] = r2(held + kept);
+          visaKept[e.id] = kept;
           if (!share && !carry && !used && !moved && !held) return;
-          o.visa = { share: share, carry: carry, charged: used, moved: moved, left: left, held: Math.max(0, held), early: Math.max(0, -held), cash: r2(o.left - Math.max(0, held)) };
-          o.total = r2(o.left - held + left);
+          o.visa = { share: share, carry: carry, charged: used, moved: moved, unsent: unsent, left: left, held: Math.max(0, held), kept: kept, early: Math.max(0, -held), cash: r2(o.left - Math.max(0, held) - kept) };
+          o.total = r2(o.left - held - kept + left);
         });
       }
 
@@ -586,7 +594,7 @@
             issues.push({ kind: "bill-over", month: month, env: e.id, over: r2(-bl) });
           }
           /* money reserved for the card stays in the bill's account */
-          var keep = envOut[e.id].visa ? envOut[e.id].visa.held : 0;
+          var keep = envOut[e.id].visa ? r2(envOut[e.id].visa.held + envOut[e.id].visa.kept) : 0;
           if (keep) envCarry[e.id] = keep;
           toRemaining += bl - keep;
         } else envCarry[e.id] = envOut[e.id].left;
@@ -1291,7 +1299,7 @@
       if (o.visa.early > 0.005) out.early.push({ env: e.id, amount: o.visa.early });
       var over = Math.max(0, -o.visa.carry);
       var want = r2(o.visa.held + over);
-      if (want >= 0.005) list.push({ env: e.id, want: want, amount: 0, over: over, budget: o.budget });
+      if (want >= 0.005) list.push({ env: e.id, want: want, amount: 0, over: over, unsent: Math.min(o.visa.unsent, o.visa.held), budget: o.budget });
     });
     /* when the card owes less than the list: what was really overspent goes first, then the rest in order */
     var room = out.owed;
@@ -1301,12 +1309,16 @@
       room = r2(room - add);
     }
     list.forEach(function (x) { give(x, x.over); });
+    /* then bills: their money is for a charge already made or coming by itself */
+    list.forEach(function (x) { if (ix.env[x.env].kind === "bill") give(x, x.want); });
+    /* then what was left over from last month, then this month's */
+    list.forEach(function (x) { give(x, r2(x.over + x.unsent)); });
     list.forEach(function (x) { give(x, x.want); });
     var wanted = 0;
     list.forEach(function (x) {
       wanted = r2(wanted + x.want);
       out.total = r2(out.total + x.amount);
-      out.rows.push({ env: x.env, want: x.want, amount: x.amount, over: x.over, from: sourcesOf(data, ix, month, x.env, x.budget, x.amount) });
+      out.rows.push({ env: x.env, want: x.want, amount: x.amount, over: x.over, unsent: Math.max(0, r2(Math.min(x.unsent, x.amount - x.over))), from: sourcesOf(data, ix, month, x.env, x.budget, x.amount) });
     });
     out.stays = r2(wanted - out.total);
     out.beyond = Math.max(0, r2(out.owed - wanted));
@@ -1338,30 +1350,57 @@
   }
 
   /*
-   * Charges made after this cycle's payment to the card, on or before the
-   * closing day, sit on the statement that is just closing.
+   * What is still unpaid on the statement that closes on the closing day of
+   * the month this cycle starts in. Money moved to the card pays the oldest
+   * first, so charges made after that day never bring a paid statement back.
    */
   function visaClosing(data, built, month) {
     var c = built.card;
     if (!c || !visaOn(data, month)) return null;
-    var start = range(month).start;
-    var cut = start.slice(0, 8) + pad(c.day);
-    if (cut < start) return null;
+    var cut = range(month).start.slice(0, 8) + pad(c.day);
     var paid = (data.moves || [])
       .filter(function (m) { return !m.del && m.to_env === c.env && monthOf(dateOf(m)) === month; })
       .map(dateOf)
       .sort()[0];
-    if (!paid || paid > cut) return null;
-    var sum = 0;
+    var newer = 0;
+    var afterPaying = 0;
     (data.payments || []).forEach(function (p) {
       var d = dateOf(p);
-      if (d < paid || d > cut || !cardCharge(built.index, c, p)) return;
-      sum += num(p.amount);
+      var amt = num(p.amount);
+      if (p.del || p.kind === "opening" || amt <= 0 || monthOf(d) !== month) return;
+      var e = findEnv(built.index, p.env);
+      if ((p.acct && built.index.acct[p.acct] ? p.acct : homeOf(built.index, e && e.id)) !== c.acct) return;
+      if (d > cut) newer += amt;
+      else if (paid && d >= paid) afterPaying += amt;
     });
-    var amount = r2(Math.min(sum, visaOwed(built, month)));
+    var amount = r2(visaOwed(built, month) - newer);
     if (amount < 0.005) return null;
     var next = addMonths(cut.slice(0, 7), 1);
-    return { amount: amount, cut: cut, due: next + "-" + pad(c.day) };
+    return { amount: amount, cut: cut, due: next + "-" + pad(c.day), after: !!paid && amount <= r2(afterPaying) };
+  }
+
+  /*
+   * What the card needs beyond the payday list (cover), and how much of the
+   * new spending the next payday pays by itself (next). While the closing
+   * statement is unpaid, cover is the part of it the list does not reach;
+   * after that, only spending over a share or outside the envelopes.
+   */
+  function visaAhead(data, built, month) {
+    var mo = built.byMonth[month];
+    var closing = visaClosing(data, built, month);
+    var unpaid = closing ? closing.amount : 0;
+    var spend = Math.max(0, r2(visaOwed(built, month) - unpaid));
+    var shares = 0;
+    var unsorted = 0;
+    Object.keys(mo ? mo.env : {}).forEach(function (id) {
+      var v = mo.env[id].visa;
+      if (v) shares += Math.max(0, Math.min(v.charged, v.share + Math.max(0, v.carry) + v.kept));
+    });
+    built.unsorted.forEach(function (u) {
+      if (u.month === month && u.amount > 0) unsorted += u.amount;
+    });
+    var cover = unpaid ? unpaid - visaList(data, built, month).total : spend - shares - unsorted;
+    return { unpaid: unpaid, cover: Math.max(0, r2(cover)), next: r2(Math.min(spend, shares)) };
   }
 
   /* what an envelope has left and has spent, the card side included */
@@ -1385,6 +1424,7 @@
     visaOwed: visaOwed,
     visaList: visaList,
     visaClosing: visaClosing,
+    visaAhead: visaAhead,
     leftOf: leftOf,
     spentOf: spentOf,
     KINDS: KINDS,

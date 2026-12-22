@@ -183,6 +183,17 @@
     return id === S.model.card.env || partOf(c, id) !== 0;
   }
 
+  /* "already in the books" checks see the envelope a card charge was sorted to */
+  function isFor(p, id) {
+    var c = chargeOf(p);
+    return c ? partOf(c, id) !== 0 : envOfPayment(p) === id;
+  }
+
+  function sameAmount(p, id, amount) {
+    var c = chargeOf(p);
+    return Math.abs(Calc.num(p.amount) - amount) < 0.01 || (!!c && Math.abs(partOf(c, id) - amount) < 0.01);
+  }
+
   function shareEnvs() {
     return activeEnvs().filter(Calc.shareable).sort(function (a, b) { return (a.kind === "bill") - (b.kind === "bill"); });
   }
@@ -215,22 +226,48 @@
     return "";
   }
 
-  /* vis says which envelopes a charge is for; the payment itself stays on the card */
-  function sortCharge(p, vis, said) {
-    S.hub.put("payments", { id: p.id, env: S.model.card.env, acct: S.model.card.acct, vis: vis });
-    Kit.toast(said);
+  /* writes, then offers to put back exactly what was there, for a few seconds */
+  var undoTimer = null;
+  function hideUndo() {
+    var el = document.getElementById("undo");
+    if (el) el.remove();
+    clearTimeout(undoTimer);
   }
 
-  /* something already in the books from another account (a posted bill, a fill-up, a trip, a hand entry) that may be this very charge */
-  function selfPosted(p) {
+  function doWithUndo(writes, said) {
+    var prev = writes.map(function (w) {
+      var old = S.hub.raw(w.table, w.row.id) || {};
+      var row = { id: w.row.id };
+      Object.keys(w.row).forEach(function (k) { row[k] = old[k] === undefined || old[k] === null ? "" : old[k]; });
+      return { table: w.table, row: row };
+    });
+    S.hub.putMany(writes);
+    hideUndo();
+    var bar = h("div", { id: "undo", class: "undo", role: "status" }, h("span", null, said),
+      h("button", { type: "button", class: "btn btn-quiet", onclick: function () {
+        hideUndo();
+        S.hub.putMany(prev);
+        redraw();
+      } }, "Undo"));
+    document.body.appendChild(bar);
+    undoTimer = setTimeout(hideUndo, 7000);
+  }
+
+  /* vis says which envelopes a charge is for; the payment itself stays on the card */
+  function sortCharge(p, vis, said) {
+    doWithUndo([{ table: "payments", row: { id: p.id, env: S.model.card.env, acct: S.model.card.acct, vis: vis } }], said);
+  }
+
+  /* something already in the books (a posted bill, a fill-up, a trip, a hand entry, a bought item) that may be this very charge */
+  function selfPosted(p, amount) {
     var month = Calc.monthOf(Calc.dateOf(p));
-    var amt = Calc.num(p.amount);
+    var amt = amount === undefined ? Calc.num(p.amount) : amount;
     var shop = Sms.bare(p.note);
     var taken = {};
     S.data.sms.forEach(function (r) { if (r.ref) taken[r.ref] = 1; });
     return S.data.payments.filter(function (x) {
-      if (["auto", "car", "household", "app"].indexOf(x.source) < 0 || x.id === p.id || taken[x.id] || x.kind === "opening" || Calc.monthOf(Calc.dateOf(x)) !== month) return false;
-      if ((x.acct || Calc.homeOf(S.model.index, envOfPayment(x))) === S.model.card.acct) return false;
+      if (["auto", "car", "household", "app", "plan"].indexOf(x.source) < 0 || x.id === p.id || taken[x.id] || x.kind === "opening" || Calc.monthOf(Calc.dateOf(x)) !== month) return false;
+      if (envOfPayment(x) === S.model.card.env && !x.vis) return false;
       /* only a posted bill may differ a little; anything else has to be the same amount within two days */
       if (x.source !== "auto") return Math.abs(Calc.num(x.amount) - amt) < 0.01 && Math.abs(Calc.daysBetween(Calc.dateOf(x), Calc.dateOf(p))) <= 2;
       var sb = (S.data.subs || []).filter(function (u) { return u.id === x.sub; })[0];
@@ -239,15 +276,34 @@
     });
   }
 
-  /* the charge and the self-posted bill are one payment: keep the bill, on the card */
-  function mergeInto(p, auto) {
-    var writes = [
-      { table: "payments", row: { id: auto.id, amount: Calc.num(p.amount), acct: S.model.card.acct } },
-      { table: "payments", row: { id: p.id, del: new Date().toISOString() } },
-    ];
-    S.data.sms.forEach(function (r) { if (r.ref === p.id) writes.push({ table: "sms", row: { id: r.id, status: "matched", ref: auto.id } }); });
-    S.hub.putMany(writes);
-    Kit.toast("Counted once, as " + (auto.note || envName(auto.env)));
+  /*
+   * The charge and what was already there are one payment: keep the entry
+   * that was there, on the card. rest: parts of the charge nothing covers,
+   * which stay on the charge itself.
+   */
+  function mergeInto(p, hits, rest) {
+    var writes = hits.map(function (t) { return { table: "payments", row: { id: t.x.id, amount: t.amount, acct: S.model.card.acct } }; });
+    var sum = (rest || []).reduce(function (n, r) { return Calc.r2(n + r.amount); }, 0);
+    if (sum) {
+      writes.push({ table: "payments", row: { id: p.id, amount: sum, env: S.model.card.env, acct: S.model.card.acct, vis: rest.length === 1 ? rest[0].env : rest.map(function (r) { return r.env + ":" + r.amount; }).join("|") } });
+    } else {
+      writes.push({ table: "payments", row: { id: p.id, del: new Date().toISOString() } });
+      S.data.sms.forEach(function (r) { if (r.ref === p.id) writes.push({ table: "sms", row: { id: r.id, status: "matched", ref: hits[0].x.id } }); });
+    }
+    doWithUndo(writes, "Counted once, as " + (hits[0].x.note || envName(hits[0].x.env)));
+  }
+
+  /* asked before anything is written; counting once is the first choice */
+  function askSame(box, envId, x, merge, add) {
+    var old = box.querySelector("#ask");
+    if (old) old.remove();
+    var ask = h("div", { id: "ask", class: "ask", role: "alert" },
+      h("p", { class: "note" }, envName(envId) + " already has " + money(x.amount) + " on " + Calc.dayLabel(Calc.dateOf(x)) + (x.note ? " (" + x.note + ")" : "") + ". Same purchase?"),
+      h("div", { class: "btn-row" },
+        h("button", { type: "button", class: "btn btn-primary", "data-merge": x.id, onclick: merge }, "Yes, count it once"),
+        h("button", { type: "button", class: "btn", "data-add": "yes", onclick: add }, "No, add this too")));
+    box.insertBefore(ask, box.querySelector(".chips") || null);
+    ask.scrollIntoView({ block: "nearest" });
   }
 
   function redraw() {
@@ -276,22 +332,27 @@
     var shared = order.filter(function (e) { return Calc.shareOf(S.data, M, e.id, monthBudget(e.id)) > 0; });
     function envChip(e) {
       chip(e.name, one === e.id, { "data-env": e.id }, function () {
-        sortCharge(p, e.id, money(Math.abs(total)) + " is " + e.name);
-        after();
+        function add() {
+          sortCharge(p, e.id, money(Math.abs(total)) + " is " + e.name);
+          after();
+        }
+        var twin = selfPosted(p).filter(function (x) { return isFor(x, e.id); })[0];
+        if (!twin) return add();
+        askSame(box, e.id, twin, function () { mergeInto(p, [{ x: twin, amount: total }]); after(); }, add);
       });
     }
+    selfPosted(p).forEach(function (x) {
+      chip("It is " + (x.note || envName(x.env)) + ", already " + (x.source === "auto" ? "posted" : "logged"), false, { "data-merge": x.id }, function () {
+        mergeInto(p, [{ x: x, amount: total }]);
+        after();
+      });
+    });
     /* envelopes with a share first, then the other spending ones; bills are folded below */
     var first = shared.concat(order.filter(function (e) { return e.kind === "spending" && shared.indexOf(e) < 0; }));
     first.forEach(envChip);
     chip("Not from an envelope", p.vis === "no", { "data-env": "no" }, function () {
       sortCharge(p, "no", "Left outside the envelopes");
       after();
-    });
-    selfPosted(p).forEach(function (x) {
-      chip("It is " + (x.note || envName(x.env)) + ", already " + (x.source === "auto" ? "posted" : "logged"), false, { "data-merge": x.id }, function () {
-        mergeInto(p, x);
-        after();
-      });
     });
     box.appendChild(chips);
     var others = order.filter(function (e) { return first.indexOf(e) < 0; });
@@ -314,8 +375,20 @@
         var n = readNumber(amtA);
         if (!envA.value || !envB.value || envA.value === envB.value) { msg.textContent = "Choose two different envelopes."; return; }
         if (n === null || isNaN(n) || n <= 0 || n >= Math.abs(total)) { msg.textContent = "Type an amount smaller than " + money(Math.abs(total)) + "."; return; }
-        sortCharge(p, envA.value + ":" + n + "|" + envB.value + ":" + Calc.r2(Math.abs(total) - n), "Split");
-        after();
+        var parts = [{ env: envA.value, amount: n }, { env: envB.value, amount: Calc.r2(Math.abs(total) - n) }];
+        function add() {
+          sortCharge(p, parts[0].env + ":" + parts[0].amount + "|" + parts[1].env + ":" + parts[1].amount, "Split");
+          after();
+        }
+        var hits = [];
+        var rest = [];
+        parts.forEach(function (part) {
+          var x = selfPosted(p, part.amount).filter(function (y) { return isFor(y, part.env) && !hits.some(function (t) { return t.x.id === y.id; }); })[0];
+          if (x) hits.push({ x: x, amount: part.amount, env: part.env });
+          else rest.push(part);
+        });
+        if (!hits.length) return add();
+        askSame(box, hits[0].env, hits[0].x, function () { mergeInto(p, hits, rest); after(); }, add);
       } }, "Save the split")));
     return box;
   }
@@ -364,12 +437,23 @@
       box.appendChild(h("p", { class: "note" }, "Open " + Calc.monthLabel(M) + " first."));
       return section("Move to the Visa", box);
     }
-    box.appendChild(h("div", { class: "list" },
+    var ahead = Calc.visaAhead(S.data, S.model, M);
+    var sums = h("div", { class: "list" },
       kv("The card owes", money(v.owed)),
-      kv("This list", money(v.total))));
-    if (v.beyond > 0.005) box.appendChild(h("p", { class: "note" }, "The card owes " + money(v.beyond) + " more than your shares cover (charges not sorted, outside the envelopes, or the rent and one-off money). Add that money as extra, below."));
-    if (v.stays > 0.005) box.appendChild(h("p", { class: "note" }, money(v.stays) + " stays in its accounts: the card does not owe it yet."));
+      kv("This list", money(v.total)));
+    if (ahead.cover > 0.005) {
+      var cover = kv("Still to cover", money(ahead.cover));
+      cover.id = "still-cover";
+      sums.appendChild(cover);
+    }
+    if (ahead.next > 0.005) sums.appendChild(kv("Next payday covers", money(ahead.next)));
+    box.appendChild(sums);
+    /* money charged after paying has its own note below */
     var closing = closingNote(M);
+    if (ahead.cover > 0.005 && !closing) box.appendChild(h("p", { class: "note" }, (ahead.unpaid ? "Not in your shares." : "Over a share or outside the envelopes.") + " Add it as extra money."));
+    var unsent = v.rows.reduce(function (n, r) { return Calc.r2(n + Math.min(r.unsent, r.amount)); }, 0);
+    if (unsent > 0.005) box.appendChild(h("p", { class: "note" }, "Includes " + money(unsent) + " not sent last month."));
+    if (v.stays > 0.005) box.appendChild(h("p", { class: "note" }, money(v.stays) + " stays in its accounts: the card does not owe it yet."));
     if (closing) box.appendChild(closing);
     var rows = [];
     v.rows.forEach(function (r) {
@@ -401,15 +485,43 @@
     v.early.forEach(function (x) {
       box.appendChild(h("p", { class: "note" }, envName(x.env) + ": " + money(x.amount) + " is already on the card. Keep it back next payday."));
     });
-    box.appendChild(h("div", { class: "btn-row" }, h("a", { class: "btn", id: "visa-extra", href: "#/move?to_acct=" + S.model.card.acct, style: "text-decoration:none" }, "Add extra money to the card")));
+    box.appendChild(h("div", { class: "btn-row", style: "margin-top:16px" }, h("a", { class: "btn btn-wide", id: "visa-extra", href: "#/move?to_acct=" + S.model.card.acct, style: "text-decoration:none" }, "Add extra money to the card")));
     box.appendChild(h("p", { class: "note" }, "Ticking here records the move. Do not log the bank message for it again."));
     return section("Move to the Visa", box);
   }
 
   function closingNote(M) {
     var c = Calc.visaClosing(S.data, S.model, M);
-    if (!c) return null;
-    return h("p", { class: "note", id: "visa-closing" }, money(c.amount) + " was charged after you paid, on or before " + Calc.dayLabel(c.cut) + ". It is on the statement closing that day, due " + Calc.dayLabel(c.due) + ". Pay it before then, without waiting for that day's salary.");
+    if (!c || !c.after) return null;
+    return h("p", { class: "note", id: "visa-closing" }, "Pay " + money(c.amount) + " to the card by " + Calc.dayLabel(c.due) + ". Charged after your Visa payment.");
+  }
+
+  /* every envelope with what it spends on the Visa: shared ones first, the other bills folded */
+  function shareList(from) {
+    var M = S.model.current;
+    function amount(e) { return Calc.shareOf(S.data, M, e.id, monthBudget(e.id)); }
+    function link(e) {
+      var v = amount(e);
+      var r = Calc.shareRow(S.data, M, e.id);
+      return h("a", { class: "row-link", href: "#/share/" + e.id + "?back=" + from, "data-share-env": e.id },
+        h("div", { class: "row-main" }, h("span", { class: "row-title" }, e.name), v && r.mode === "month" ? h("span", { class: "row-sub" }, "This cycle only") : null),
+        h("span", { class: "amt" + (v ? "" : " muted") }, v ? money(v) : "none"), chevron());
+    }
+    var all = shareEnvs();
+    var shared = all.filter(function (e) { return amount(e) > 0; });
+    var spending = all.filter(function (e) { return e.kind !== "bill" && shared.indexOf(e) < 0; });
+    var bills = all.filter(function (e) { return e.kind === "bill" && shared.indexOf(e) < 0; });
+    var box = h("div", { id: "share-list" });
+    box.appendChild(h("div", { class: "list" }, shared.concat(spending).map(link)));
+    if (bills.length) box.appendChild(h("details", { class: "folded" }, h("summary", null, "Bills and committed"), h("div", { class: "list" }, bills.map(link))));
+    return box;
+  }
+
+  function viewShares(main) {
+    if (!visaOpen()) return viewMissing(main);
+    main.appendChild(back("Visa", "/visa"));
+    main.appendChild(h("div", null, title("Visa shares", "How much of each envelope you spend on the Visa, " + Calc.monthLabel(S.model.current) + ".")));
+    main.appendChild(shareList("shares"));
   }
 
   function viewVisa(main) {
@@ -417,19 +529,14 @@
     var M = S.model.current;
     main.appendChild(back("Month"));
     main.appendChild(h("div", null, title("Visa", "How much of each envelope is spent on the card, what is not sorted yet, and what to move to it.")));
-    var list = h("div", { class: "list", id: "share-list" });
-    shareEnvs().forEach(function (e) {
-      list.appendChild(h("a", { class: "row-link", href: "#/share/" + e.id },
-        h("div", { class: "row-main" }, h("span", { class: "row-title" }, e.name), h("span", { class: "row-sub" }, shareText(e))), chevron()));
-    });
     if (visaLive()) {
       main.appendChild(unsortedSection());
       main.appendChild(visaMoveSection(M));
     }
-    main.appendChild(section("Shares, " + Calc.monthLabel(M), list));
+    main.appendChild(section("Shares, " + Calc.monthLabel(M), shareList("visa")));
   }
 
-  function viewShare(main, id) {
+  function viewShare(main, id, query) {
     var e = env(id);
     if (!visaOpen() || !e || !Calc.shareable(e)) return viewMissing(main);
     var M = S.model.current;
@@ -437,9 +544,13 @@
     var row = Calc.shareRow(S.data, M, id);
     var now = Calc.shareOf(S.data, M, id, budget);
     var pick = !now ? "none" : row.all === "yes" ? "all" : "share";
-    main.appendChild(back("Visa", "/visa"));
+    var from = query && (query.back === "shares" || query.back === "visa") ? query.back : "";
+    var oneCycle = !!row && row.mode === "month";
+    if (from) main.appendChild(back(from === "shares" ? "Visa shares" : "Visa", "/" + from));
+    else main.appendChild(back(e.name, "/env/" + id));
     main.appendChild(h("h1", { class: "page-title" }, e.name));
-    main.appendChild(h("p", { class: "page-lead" }, "Spent from the Visa in " + Calc.monthLabel(M) + ". Budget " + money(budget) + "."));
+    main.appendChild(h("p", { class: "page-lead" }, "How much of this envelope you spend on the Visa. " + Calc.monthLabel(M) + " budget " + money(budget) + "."));
+    main.appendChild(h("p", { class: "note", id: "share-current" }, "Now: " + (now ? money(now) : "none") + (row ? oneCycle ? ", this cycle only." : ", from now on." : ".")));
     var chips = h("div", { class: "chips", role: "group", "aria-label": "How much from the Visa" });
     var amount = numberInput(pick === "share" ? now : "", { id: "share-amount", placeholder: "0.00", enterkeyhint: "done" });
     var amountField = field("Amount from the Visa", amount);
@@ -469,12 +580,17 @@
       if (mode === "from" && S.hub.get("vshares", M + "_" + id)) writes.push({ table: "vshares", row: { id: M + "_" + id, del: new Date().toISOString() } });
       S.hub.putMany(writes);
       Kit.toast(e.name + ": " + shareText(e));
-      go("/env/" + id);
+      go(from ? "/" + from : "/env/" + id);
     }
-    var form = h("form", { onsubmit: function (ev) { ev.preventDefault(); save("month"); } }, chips, h("div", { style: "margin-top:14px" }, amountField), cash, msg,
-      h("div", { class: "btn-row" },
-        h("button", { class: "btn btn-primary", type: "submit", id: "share-cycle" }, "This cycle only"),
-        h("button", { class: "btn", type: "button", id: "share-from", onclick: function () { save("from"); } }, "From now on")));
+    /* the main button, and the keyboard's Go, keep the kind of share it already is */
+    var main1 = oneCycle ? "month" : "from";
+    function button(mode, isMain) {
+      var a = { class: "btn" + (isMain ? " btn-primary" : ""), type: isMain ? "submit" : "button", id: mode === "from" ? "share-from" : "share-cycle" };
+      if (!isMain) a.onclick = function () { save(mode); };
+      return h("button", a, mode === "from" ? "Save from now on" : "Save this cycle only");
+    }
+    var form = h("form", { onsubmit: function (ev) { ev.preventDefault(); save(main1); } }, chips, h("div", { style: "margin-top:14px" }, amountField), cash, msg,
+      h("div", { class: "btn-row" }, button(main1, true), button(oneCycle ? "from" : "month", false)));
     main.appendChild(form);
     paint();
   }
@@ -497,18 +613,19 @@
         h("span", { class: "banner-title" }, head), h("span", { class: "banner-text" }, text)));
     }
     if (n) banner("unsorted-banner", n === 1 ? "1 Visa charge not sorted" : n + " Visa charges not sorted", "One tap picks the envelope.");
-    var v = Calc.visaList(S.data, S.model, M);
-    if (statusOf(M) === "open" && v.total > 0.005 && !shareMoves(M).length) banner("move-banner", "Move " + money(v.total) + " to the Visa", "The card owes " + money(v.owed) + ".");
+    /* one reminder, there until the closing statement is paid in full */
     var c = Calc.visaClosing(S.data, S.model, M);
-    if (c) banner("closing-banner", money(c.amount) + " on the closing statement", "Due " + Calc.dayLabel(c.due) + ".");
+    if (!c) return;
+    if (c.after) banner("closing-banner", "Pay " + money(c.amount) + " to the card by " + Calc.dayLabel(c.due), "Charged after your Visa payment");
+    else if (statusOf(M) === "open") banner("move-banner", "Move " + money(c.amount) + " to the Visa", "Left on the last bill, due " + Calc.dayLabel(c.due) + ".");
   }
 
   /* two figures for an envelope with a Visa share: card budget and cash */
   function twoFigures(o) {
     var v = o.visa;
     return h("span", { class: "env-two" },
-      h("small", null, "Visa"), h("b", { class: v.left < 0 ? "neg" : "" }, money(v.left)),
-      h("small", null, "Account"), h("b", { class: v.cash < 0 ? "neg" : "" }, money(v.cash)));
+      h("small", null, v.left < 0 ? "Visa over" : "Visa left"), h("b", { class: v.left < 0 ? "neg" : "" }, money(Math.abs(v.left))),
+      h("small", null, "In account"), h("b", { class: v.cash < 0 ? "neg" : "" }, money(v.cash)));
   }
 
   /* ---------------------------------------------------------------- */
@@ -865,7 +982,9 @@
       h("span", { class: "nc-label" }, "Next month starts at"),
       h("span", { class: "nc-big" }, money(n.startsAtCap), h("span", { class: "cur" }, "SAR")),
       h("span", { class: "nc-pace" }, "At today's pace " + money(n.startsAtPace)),
-      h("span", { class: "nc-line" }, parts.length ? parts.join(" + ") : "Nothing carried over: spending is on track and no card is waiting."),
+      h("span", { class: "nc-line" }, parts.length ? parts.join(" + ") : visaOpen() && Calc.visaOwed(S.model, S.model.current) > 0.005
+        ? "Spending is on track. The card owes " + money(Calc.visaOwed(S.model, S.model.current)) + "."
+        : "Nothing carried over: spending is on track and no card is waiting."),
       chevron());
   }
 
@@ -1038,23 +1157,35 @@
     main.appendChild(h("h1", { class: "page-title" }, e.name));
     main.appendChild(h("p", { class: "page-lead" }, KIND_NAMES[e.kind] + (e.home_acct ? ", kept in " + acctName(e.home_acct) : "")));
     var v = o.visa;
-    function figure(n, label, id) {
-      return h("div", { class: "hero", id: id }, h("span", { class: "hero-value" + (n < 0 ? " neg" : "") }, money(n), h("span", { class: "cur" }, "SAR")), h("span", { class: "hero-label" }, label));
+    function figure(n, label, id, bad) {
+      return h("div", { class: "hero", id: id }, h("span", { class: "hero-value" + (n < 0 || bad ? " neg" : "") }, money(n), h("span", { class: "cur" }, "SAR")), h("span", { class: "hero-label" }, label));
     }
-    if (v) main.appendChild(h("div", { class: "two-hero" }, figure(v.left, "Left on the Visa", "hero-visa"), figure(v.cash, "Left in its account", "hero-cash")));
+    if (v) main.appendChild(h("div", { class: "two-hero" }, figure(Math.abs(v.left), v.left < 0 ? "Visa over" : "Visa left", "hero-visa", v.left < 0), figure(v.cash, "In account", "hero-cash")));
     else main.appendChild(figure(o.left || 0, "Left in " + Calc.monthLabel(M)));
+    /* the editor for this envelope's share, right under its figures */
+    if (visaOpen() && Calc.shareable(e)) {
+      var mine = Calc.shareOf(S.data, M, id, monthBudget(id));
+      main.appendChild(h("div", { class: "list", style: "margin-bottom:12px" }, h("a", { class: "row-link", href: "#/share/" + id, id: "share-row" },
+        h("div", { class: "row-main" }, h("span", { class: "row-title" }, "From the Visa: " + (mine ? money(mine) : "none"))), chevron())));
+    }
     var advice = v && shareAdvice(id);
     if (advice) main.appendChild(h("p", { class: "note", id: "share-advice" }, advice));
 
     var rows = h("div", { class: "list" });
     if (o.carry || o.opening) rows.appendChild(kv("Brought forward", money((o.carry || 0) + (o.opening || 0))));
     rows.appendChild(kv(e.kind === "remaining" ? "This month (salary less budgets)" : "Budget this month", money(o.budget || 0)));
-    if (o.moved) rows.appendChild(kv(o.moved > 0 ? "Moved in" : "Moved out", money(Math.abs(o.moved))));
+    /* share money moved to the card is not "moved out" */
+    var toCard = S.model.card && id !== S.model.card.env && M >= Calc.VISA_FROM
+      ? shareMoves(M).reduce(function (n, x) { return x.from_env === id ? Calc.r2(n + Calc.num(x.amount)) : n; }, 0) : 0;
+    var moved = Calc.r2((o.moved || 0) + toCard);
+    if (moved) rows.appendChild(kv(moved > 0 ? "Moved in" : "Moved out", money(Math.abs(moved))));
+    if (toCard) rows.appendChild(kv("Sent to the Visa", money(toCard)));
     if (o.received) rows.appendChild(kv("Money in", money(o.received)));
     rows.appendChild(kv(v ? "Spent from the account" : "Spent", money(o.spent || 0)));
     if (v) {
       rows.appendChild(kv("Visa share this cycle", money(v.share)));
-      if (v.carry) rows.appendChild(kv(v.carry > 0 ? "Unspent on the Visa before" : "Overspent on the Visa before", money(Math.abs(v.carry))));
+      if (v.carry > 0) rows.appendChild(h("div", { class: "kv" }, h("span", null, money(v.carry) + " kept for later on the Visa")));
+      else if (v.carry < 0) rows.appendChild(kv("Overspent on the Visa before", money(-v.carry)));
       rows.appendChild(kv("Charged on the Visa", money(v.charged)));
     }
     if (e.kind === "fund" && Calc.num(e.target)) rows.appendChild(kv("Target", money(e.target) + (e.target_date ? " by " + e.target_date : "")));
@@ -1120,8 +1251,7 @@
         { class: "btn-row", style: "margin-top:16px" },
         h("a", { class: "btn btn-primary", href: "#/add?env=" + id, style: "text-decoration:none" }, "Add payment"),
         h("a", { class: "btn", href: "#/move?from=" + id, style: "text-decoration:none" }, "Move money"),
-        h("a", { class: "btn", href: "#/edit-env/" + id, style: "text-decoration:none" }, "Settings"),
-        visaLive() && Calc.shareable(e) ? h("a", { class: "btn", id: "share-btn", href: "#/share/" + id, style: "text-decoration:none" }, "Visa share") : null
+        h("a", { class: "btn", href: "#/edit-env/" + id, style: "text-decoration:none" }, "Settings")
       )
     );
 
@@ -1398,8 +1528,6 @@
     var expl = h("p", { class: "note" });
     var kindSel = select([{ value: "", label: "Extra money to the card" }, { value: "yes", label: "Its Visa share" }], existing ? existing.vshare || "" : "", { id: "mv-vshare" });
     var kindField = field("This money is", kindSel, "Extra money, like the rent share or one-off money, never shows as left on the Visa.");
-    var kindTouched = !!existing;
-    kindSel.addEventListener("change", function () { kindTouched = true; });
     function shareMove() {
       if (!visaLive() || toEnv.value !== S.model.card.env) return false;
       var e = env(fromEnv.value);
@@ -1407,10 +1535,6 @@
     }
     function paintKind() {
       kindField.hidden = !shareMove();
-      if (kindField.hidden || kindTouched) return;
-      var mo = S.model.byMonth[S.model.current];
-      var v = mo && mo.env[fromEnv.value] && mo.env[fromEnv.value].visa;
-      kindSel.value = v && v.held + Math.max(0, -v.carry) > 0.004 ? "yes" : "";
     }
     function explain() {
       paintKind();
@@ -1646,8 +1770,8 @@
     activeEnvs().forEach(function (e) {
       var o = mo.env[e.id];
       if (!o) return;
-      if (e.kind === "bill") billsLeft += o.left - (o.visa ? o.visa.held : 0);
-      else if (o.visa) rolling.push(e.name + " " + money(o.visa.left) + " on the Visa and " + money(o.visa.cash) + " in the account");
+      if (e.kind === "bill") billsLeft += o.left - (o.visa ? o.visa.held + o.visa.kept : 0);
+      else if (o.visa) rolling.push(e.name + " " + money(Math.abs(o.visa.left)) + (o.visa.left < 0 ? " over on the Visa" : " kept for later on the Visa") + " and " + money(o.visa.cash) + " in the account");
       else if (e.kind !== "remaining" && Math.abs(o.left) >= 0.005) rolling.push(e.name + " " + money(o.left));
     });
     main.appendChild(h("p", { class: "page-lead" }, "Step 2 of 4: close " + Calc.monthLabel(m) + ". Once closed, nothing new can be dated into it unless you reopen it."));
@@ -1754,8 +1878,9 @@
     if (m === S.model.current && visaLive()) {
       main.appendChild(h("p", { class: "note" }, "After the transfers above:"));
       main.appendChild(visaMoveSection(m));
-    } else if (m === S.model.current && visaOpen()) {
-      main.appendChild(h("p", { class: "note" }, h("a", { href: "#/visa" }, "Set the Visa shares")));
+    }
+    if (m === S.model.current && visaOpen()) {
+      main.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, h("a", { class: "btn btn-wide", id: "set-shares", href: "#/shares", style: "text-decoration:none" }, "Set the Visa shares")));
     }
     main.appendChild(h("div", { class: "save-bar" }, primary("Done", function () { go("/"); })));
   }
@@ -2544,16 +2669,27 @@
     var now = new Date().toISOString();
     var pays = [];
     var marks = [];
+    var linked = {};
+    S.household.all("trips").forEach(function (t) { if (t.budget_ref) linked[t.budget_ref] = 1; });
     tripsWaiting().forEach(function (t) {
       if (t.auto !== "yes") return;
       var e = Calc.findEnv(S.model.index, t.env);
       var d = String(t.date || today()).slice(0, 10);
       if (!e || !(Calc.num(t.total) > 0) || statusOf(Calc.monthOf(d)) === "closed") return;
       if (S.hub.get("payments", "trip-" + t.id)) return;
+      /* the bank's message came first and was sorted to this envelope: that is the purchase */
+      var seen = S.data.payments.filter(function (x) {
+        return chargeOf(x) && !linked[x.id] && isFor(x, e.id) && sameAmount(x, e.id, Calc.num(t.total)) && Math.abs(Calc.daysBetween(Calc.dateOf(x), d)) <= 2;
+      })[0];
+      if (seen) {
+        linked[seen.id] = 1;
+        marks.push({ table: "trips", row: { id: t.id, budget: "posted", budget_ref: seen.id, posted: now } });
+        return;
+      }
       pays.push({ table: "payments", row: tripPayment(t, e.id, "", Calc.r2(Calc.num(t.total)), d, tripItems(t)) });
       marks.push({ table: "trips", row: { id: t.id, budget: "posted", budget_ref: "trip-" + t.id, posted: now } });
     });
-    if (!pays.length) return;
+    if (!marks.length) return;
     S.hub.putMany(pays);
     S.household.putMany(marks);
     refresh();
@@ -2586,8 +2722,8 @@
   function lookalikes(t, envId, amount) {
     var d = String(t.date || today()).slice(0, 10);
     return S.data.payments.filter(function (p) {
-      if (p.id === "trip-" + t.id || envOfPayment(p) !== envId) return false;
-      if (Math.abs(Calc.num(p.amount) - amount) > 0.01) return false;
+      if (p.id === "trip-" + t.id || !isFor(p, envId)) return false;
+      if (!sameAmount(p, envId, amount)) return false;
       return Math.abs(Calc.daysBetween(Calc.dateOf(p), d)) <= 3;
     });
   }
@@ -2725,8 +2861,8 @@
         if (statusOf(Calc.monthOf(d)) === "closed") return;
         var amount = Calc.r2(Calc.num(r.cost));
         var same = S.data.payments.filter(function (x) {
-          if (x.source === "car" || used[x.id] || envOfPayment(x) !== envRow.id) return false;
-          return Math.abs(Calc.num(x.amount) - amount) < 0.01 && Math.abs(Calc.daysBetween(Calc.dateOf(x), d)) <= 1;
+          if (x.source === "car" || used[x.id] || !isFor(x, envRow.id)) return false;
+          return sameAmount(x, envRow.id, amount) && Math.abs(Calc.daysBetween(Calc.dateOf(x), d)) <= 1;
         })[0];
         if (same) {
           used[same.id] = r.id;
@@ -2747,14 +2883,14 @@
     var want = {};
     if (fuelEnv) {
       S.data.payments.forEach(function (p) {
-        if (p.source !== "sms" || envOfPayment(p) !== fuelEnv.id || Calc.dateOf(p) < start || used[p.id] || Calc.num(p.amount) <= 0) return;
+        if (p.source !== "sms" || !isFor(p, fuelEnv.id) || Calc.dateOf(p) < start || used[p.id] || Calc.num(p.amount) <= 0) return;
         want["b-" + p.id] = p;
       });
     }
     Object.keys(want).forEach(function (id) {
       var p = want[id];
       if (bank[id] && !bank[id].del) return;
-      marks.push({ table: "bank", row: { id: id, ref: p.id, date: Calc.dateOf(p), amount: Calc.r2(Calc.num(p.amount)), merchant: p.note || "", done: "" } });
+      marks.push({ table: "bank", row: { id: id, ref: p.id, date: Calc.dateOf(p), amount: Calc.r2(chargeOf(p) ? partOf(chargeOf(p), fuelEnv.id) : Calc.num(p.amount)), merchant: p.note || "", done: "" } });
     });
     Object.keys(bank).forEach(function (id) {
       var b = bank[id];
@@ -2849,7 +2985,8 @@
           { class: "row", "data-trip": t.id },
           h("div", { class: "row-main" }, h("span", { class: "row-title" }, tripStore(t) + ", " + Calc.dayLabel(String(t.date).slice(0, 10)) + (t.by ? ", " + t.by : "")), h("span", { class: "row-sub" }, sub)),
           Kit.confirmButton("Undo", "Tap again", function () {
-            if (pay) {
+            /* a trip linked to the bank's own charge leaves that charge alone */
+            if (pay && pay.source !== "sms") {
               if (statusOf(Calc.monthOf(Calc.dateOf(pay))) === "closed") { Kit.toast("That month is closed."); return; }
               S.hub.remove("payments", pay.id);
             }
@@ -2970,6 +3107,17 @@
       });
   }
 
+  /* bank charges on the card in a month that could be this purchase, not yet tied to a bought item */
+  function cardCharges(envId, amount, month, unsorted) {
+    var tied = {};
+    (S.data.purchases || []).forEach(function (x) { if (x.ref) tied[x.ref] = 1; });
+    return S.data.payments.filter(function (x) {
+      var c = x.source === "sms" && !tied[x.id] && Calc.monthOf(Calc.dateOf(x)) === month && chargeOf(x);
+      if (!c) return false;
+      return Math.abs(partOf(c, envId) - amount) < 0.01 || (unsorted && !!c.unsorted && Math.abs(c.unsorted - amount) < 0.01);
+    });
+  }
+
   /** The envelope's plan: what is saved now and what goes in each month pay for the list from the top. */
   function purchasePlanOf(envId) {
     var e = env(envId);
@@ -2978,10 +3126,31 @@
     var oe = mo && mo.env[envId];
     var saved = oe ? (oe.visa ? oe.visa.cash : oe.left) : 0;
     var monthly = Calc.num(e.standard);
-    return { saved: saved, monthly: monthly, rows: Calc.purchasePlan(purchasesOf(envId), saved, monthly, M, { today: today() }), summary: Calc.purchaseSummary(purchasesOf(envId), saved, today()) };
+    var items = purchasesOf(envId);
+    /* with a Visa share, an instalment's money may be on the card already: not taken from the account again */
+    var covered = 0;
+    if (oe && oe.visa) {
+      var nextPay = Calc.range(Calc.addMonths(M, 1)).start;
+      var used = {};
+      var due = 0;
+      items = items.map(function (it) {
+        if (Calc.itemType(it) !== "instalment" || !it.by || it.by >= nextPay) return it;
+        var charged = cardCharges(envId, Calc.num(it.price), M, false).filter(function (x) { return !used[x.id]; })[0];
+        if (!charged) {
+          due = Calc.r2(due + Calc.num(it.price));
+          return it;
+        }
+        used[charged.id] = 1;
+        return Object.assign({}, it, { by: "", charged: true });
+      });
+      covered = Math.min(Math.max(0, oe.visa.left), due);
+    }
+    var have = Calc.r2(saved + covered);
+    return { saved: saved, monthly: monthly, rows: Calc.purchasePlan(items, have, monthly, M, { today: today() }), summary: Calc.purchaseSummary(items, have, today()) };
   }
 
   function planText(r) {
+    if (r.item.charged) return "Charged on the Visa. Mark it bought";
     if (r.state === "due") return r.date ? "Due " + Calc.dayLabel(r.date) + (r.days < 0 ? ", " + (-r.days) + " days late" : r.days === 0 ? ", today" : ", in " + r.days + (r.days === 1 ? " day" : " days")) : "Instalment, no date yet";
     if (r.state === "inflow") return r.item.by ? "Money in, expected " + Calc.dayLabel(r.item.by) : "Money in, counted as saved";
     if (r.state === "ready") return "Ready now";
@@ -3065,7 +3234,8 @@
           Kit.confirmButton("Undo", "Tap again", function () {
             var pay = it.ref ? S.hub.get("payments", it.ref) : null;
             if (pay && statusOf(Calc.monthOf(Calc.dateOf(pay))) === "closed") { Kit.toast("That month is closed."); return; }
-            if (pay) S.hub.remove("payments", pay.id);
+            /* tied to the bank's own charge: that stays */
+            if (pay && pay.source !== "sms") S.hub.remove("payments", pay.id);
             S.hub.put("purchases", { id: it.id, status: "", bought: "", paid: "", ref: "" });
             render();
           }, "btn btn-quiet")));
@@ -3130,7 +3300,7 @@
     var bmsg = errorLine();
     var p = purchasePlanOf(it.env);
     var mine = p.rows.filter(function (r) { return r.item.id === it.id; })[0];
-    main.appendChild(section("Bought it", h("div", null,
+    var boughtBox = h("div", null,
       mine && mine.type === "oneoff" && mine.state !== "ready" ? h("p", { class: "note", style: "margin-top:0" }, "Not fully saved for yet: " + e.name + " has " + money(p.saved) + ". Buying it now leaves less for the rest of the list.") : null,
       h("div", { class: "two" }, field("Paid", amount), field("Date", date)),
       field("Paid from", acctSel),
@@ -3140,14 +3310,27 @@
         if (n === null || isNaN(n) || n <= 0) { bmsg.textContent = "Type what you paid."; return; }
         var d = date.value || today();
         if (statusOf(Calc.monthOf(d)) === "closed") { bmsg.textContent = Calc.monthLabel(Calc.monthOf(d)) + " is closed. Change the date."; return; }
-        var pid = "buy-" + it.id;
-        S.hub.putMany([
-          { table: "payments", row: { id: pid, date: d, env: it.env, acct: acctSel.value, amount: n, label: "", note: it.name, kind: "spend", source: "plan" } },
-          { table: "purchases", row: { id: it.id, status: "bought", bought: d, paid: n, ref: pid } },
-        ]);
-        Kit.toast("Bought " + it.name + ". " + money(n) + " from " + e.name);
-        go("/buy/" + it.env);
-      } }, "Mark as bought")))));
+        function add() {
+          var pid = "buy-" + it.id;
+          S.hub.putMany([
+            { table: "payments", row: { id: pid, date: d, env: it.env, acct: acctSel.value, amount: n, label: "", note: it.name, kind: "spend", source: "plan" } },
+            { table: "purchases", row: { id: it.id, status: "bought", bought: d, paid: n, ref: pid } },
+          ]);
+          Kit.toast("Bought " + it.name + ". " + money(n) + " from " + e.name);
+          go("/buy/" + it.env);
+        }
+        /* the bank may have logged this on the card already */
+        var seen = cardCharges(it.env, n, Calc.monthOf(d), true)[0];
+        if (!seen) return add();
+        askSame(boughtBox, it.env, seen, function () {
+          var writes = [{ table: "purchases", row: { id: it.id, status: "bought", bought: Calc.dateOf(seen), paid: n, ref: seen.id } }];
+          if (chargeOf(seen).unsorted) writes.push({ table: "payments", row: { id: seen.id, env: S.model.card.env, acct: S.model.card.acct, vis: it.env } });
+          S.hub.putMany(writes);
+          Kit.toast("Bought " + it.name + ", counted once");
+          go("/buy/" + it.env);
+        }, add);
+      } }, "Mark as bought")));
+    main.appendChild(section("Bought it", boughtBox));
     main.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, Kit.confirmButton("Delete", "Tap again to delete", function () {
       S.hub.remove("purchases", it.id);
       go("/buy/" + it.env);
@@ -3296,6 +3479,7 @@
         card: S.model.card ? S.model.card.acct : "",
         cardEnv: S.model.card ? S.model.card.env : "",
         visaOn: function (m) { return Calc.visaOn(S.data, m); },
+        visaFrom: Calc.VISA_FROM,
         closed: function (m) { return statusOf(m) === "closed"; },
       };
       var pays = [];
@@ -3478,7 +3662,7 @@
     box.appendChild(h("p", { class: "note" }, (r.reason === "money-in" ? "Money in" : "Paid") + (r.acct ? " from " + acctName(r.acct) : "") + (held.length > 1 ? ". " + acctName(r.acct) + " holds " + held.map(function (e) { return e.name; }).join(", ") + "." : ".")));
     box.appendChild(field("Envelope", envSel));
     /* card charges are never placed by shop once the Visa shares run */
-    if (visaLive() && r.acct === S.model.card.acct) remember.checked = false;
+    if (visaOpen() && r.acct === S.model.card.acct) remember.checked = false;
     else if (r.key) box.appendChild(h("label", { class: "check-line" }, remember, h("span", null, "Next time, put \"" + (r.what || r.merchant) + "\" here by itself")));
     box.appendChild(rawText(r));
     box.appendChild(msg);
@@ -3623,7 +3807,8 @@
       case "buy": viewBuy(main, a[0]); break;
       case "buyitem": viewBuyItem(main, a[0], r.query); break;
       case "visa": viewVisa(main); break;
-      case "share": viewShare(main, a[0]); break;
+      case "share": viewShare(main, a[0], r.query); break;
+      case "shares": viewShares(main); break;
       case "charge": viewCharge(main, a[0]); break;
       default: viewMissing(main);
     }
@@ -3647,7 +3832,7 @@
   }
 
   function paintTabs(name) {
-    var owner = { "": "", env: "", accounts: "accounts", acct: "accounts", plan: "plan", month: "plan", more: "more", setup: "more", "edit-env": "more", "edit-acct": "more", reserves: "more", history: "more", import: "more", payday: "", "payday-acct": "", trips: "", inbox: "", subs: "", sub: "", buy: "", buyitem: "", next: "", sweep: "more", visa: "more", share: "more", charge: "" }[name];
+    var owner = { "": "", env: "", accounts: "accounts", acct: "accounts", plan: "plan", month: "plan", more: "more", setup: "more", "edit-env": "more", "edit-acct": "more", reserves: "more", history: "more", import: "more", payday: "", "payday-acct": "", trips: "", inbox: "", subs: "", sub: "", buy: "", buyitem: "", next: "", sweep: "more", visa: "more", share: "more", shares: "more", charge: "" }[name];
     Object.keys(tabEls).forEach(function (k) {
       if (k === "add") return;
       if (k === owner) tabEls[k].setAttribute("aria-current", "page");
