@@ -2,7 +2,7 @@
 "use strict";
 var cp = require("child_process");
 var path = require("path");
-var files = ["calc.test.js", "sms.test.js", "hub.test.js"];
+var files = ["calc.test.js", "sms.test.js", "hub.test.js", "visa.test.js"];
 var failed = 0;
 files.forEach(function (f) {
   var r = cp.spawnSync(process.execPath, [path.join(__dirname, f)], { stdio: "inherit" });

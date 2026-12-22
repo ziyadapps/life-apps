@@ -818,3 +818,12 @@ textarea.field-input {
 .sweep-row { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); }
 .sweep-row .row-main { flex: 1; min-width: 0; }
 .sweep-row .row-title { white-space: normal; overflow: visible; }
+
+/* Visa shares: two figures on a row and on the envelope screen, and tap-to-sort chips */
+.env-two { display: grid; grid-template-columns: auto auto; align-items: baseline; justify-content: end; column-gap: 6px; flex: none; font-variant-numeric: tabular-nums; text-align: end; }
+.env-two small { color: var(--muted); font-size: 12px; }
+.env-two .neg { color: var(--bad); }
+.two-hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.two-hero .hero-value { font-size: 28px; }
+.charge .chip { min-height: 44px; }
+.charge summary { padding: 12px 0; }

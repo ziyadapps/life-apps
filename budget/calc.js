@@ -254,6 +254,88 @@
   }
 
   /* ---------------------------------------------------------------- */
+  /*  Visa shares                                                      */
+  /*                                                                   */
+  /*  A share is the part of an envelope spent on the card. The books   */
+  /*  do not change shape: a card charge stays on the Visa envelope    */
+  /*  and account, and which envelope it was for is kept beside it     */
+  /*  (payments.vis). Per envelope this works out "left on the Visa"   */
+  /*  (a spending budget, never cash) and the cash still reserved for  */
+  /*  the card. Nothing happens before VISA_FROM or until a share is   */
+  /*  set.                                                             */
+  /* ---------------------------------------------------------------- */
+
+  var VISA_FROM = "2027-01";
+
+  function visaCard(ix) {
+    var a = ix.accts.filter(function (x) { return x.type === "credit" && x.active !== "no"; })[0] || ix.acct.visa;
+    if (!a) return null;
+    var e = ix.envs.filter(function (x) { return x.home_acct === a.id && x.kind === "fund"; })[0];
+    if (!e) return null;
+    return { acct: a.id, env: e.id, limit: num(a.limit) || num(e.target), day: num(a.statement_day) || num(ix.settings.card_statement_day) || 25 };
+  }
+
+  function shareable(e) {
+    return !!e && (e.kind === "spending" || e.kind === "bill");
+  }
+
+  function visaOn(data, month) {
+    if (month < VISA_FROM) return false;
+    return (data.vshares || []).some(function (r) {
+      return !r.del && r.month <= month && (r.all === "yes" || num(r.amount) > 0);
+    });
+  }
+
+  /* the row that decides an envelope's share in a month: that month's own, else the latest "from now on" */
+  function shareRow(data, month, envId) {
+    var own = null;
+    var from = null;
+    (data.vshares || []).forEach(function (r) {
+      if (r.del || r.env !== envId) return;
+      if (r.mode === "month") {
+        if (r.month === month) own = r;
+      } else if (r.month <= month && (!from || r.month > from.month)) from = r;
+    });
+    return own || from;
+  }
+
+  /* never more than the envelope's budget */
+  function shareOf(data, month, envId, budget) {
+    var r = month < VISA_FROM ? null : shareRow(data, month, envId);
+    if (!r) return 0;
+    var b = Math.max(0, num(budget));
+    return r2(r.all === "yes" ? b : Math.min(b, Math.max(0, num(r.amount))));
+  }
+
+  /* "no", "envId", or "envId:12.50|other:3": which envelopes a charge is for, and how much each */
+  function visParts(vis, total) {
+    var left = Math.abs(total);
+    var out = [];
+    String(vis || "").split("|").forEach(function (bit) {
+      if (!bit || bit === "no") return;
+      var p = bit.split(":");
+      var amt = r2(p.length > 1 ? Math.min(left, num(p[1])) : left);
+      left = r2(left - amt);
+      if (amt > 0) out.push({ env: p[0], amount: total < 0 ? -amt : amt });
+    });
+    return out;
+  }
+
+  /* what a payment is on the card: null if it is not a card charge or refund */
+  function cardCharge(ix, card, p) {
+    if (!card || p.del || p.kind === "opening" || p.kind === "adjust") return null;
+    var e = findEnv(ix, p.env);
+    if (!e || (e.id !== card.env && !shareable(e))) return null;
+    if ((p.acct && ix.acct[p.acct] ? p.acct : homeOf(ix, e.id)) !== card.acct) return null;
+    var amt = num(p.amount);
+    /* money put on the card by hand (the limit, a correction) is not a refund */
+    if (e.id === card.env && amt < 0 && p.source !== "sms") return null;
+    var parts = p.vis ? visParts(p.vis, amt) : e.id === card.env ? [] : [{ env: e.id, amount: amt }];
+    var rest = p.vis === "no" ? 0 : r2(amt - parts.reduce(function (s, x) { return s + x.amount; }, 0));
+    return { parts: parts, unsorted: rest };
+  }
+
+  /* ---------------------------------------------------------------- */
   /*  the ledger                                                       */
   /* ---------------------------------------------------------------- */
 
@@ -288,6 +370,15 @@
       start = firstOpen || monthOf(today);
     }
     var last = monthOf(today);
+    var card = visaCard(ix);
+    var charged = {}; /* month -> env -> sorted card charges */
+    var sent = {}; /* month -> env -> share money moved to the card */
+    var unsorted = [];
+    function tally(map, month, env, amt) {
+      var m = (map[month] = map[month] || {});
+      m[env] = r2((m[env] || 0) + amt);
+    }
+    var cardParts = [];
 
     /* every row that counts, tagged with its month */
     var lines = [];
@@ -314,6 +405,15 @@
       }
       var envId = e ? e.id : null;
       var acct = p.acct && ix.acct[p.acct] ? p.acct : homeOf(ix, envId);
+      var cc = card && visaOn(data, month) ? cardCharge(ix, card, p) : null;
+      if (cc) {
+        envId = card.env;
+        cc.parts.forEach(function (x) {
+          tally(charged, month, x.env, x.amount);
+          cardParts.push({ env: x.env, date: date, amount: x.amount });
+        });
+        if (cc.unsorted) unsorted.push({ month: month, date: date, amount: cc.unsorted, payment: p });
+      }
       if (p.acct && !ix.acct[p.acct]) issues.push({ kind: "unknown-account", id: p.id, acct: p.acct });
       line(month, date, envId, acct, -amt, "payment", p);
     });
@@ -328,6 +428,10 @@
       var toAcct = mv.to_acct || (mv.to_env ? homeOf(ix, mv.to_env) : null);
       line(month, date, mv.from_env || null, fromAcct || null, -a, "move", mv);
       line(month, date, mv.to_env || null, toAcct || null, a, "move", mv);
+      if (card && mv.vshare === "yes" && visaOn(data, month)) {
+        if (mv.to_env === card.env && mv.from_env) tally(sent, month, mv.from_env, a);
+        else if (mv.from_env === card.env && mv.to_env) tally(sent, month, mv.to_env, -a);
+      }
     });
 
     (data.reserve_moves || []).forEach(function (rm) {
@@ -356,7 +460,14 @@
       }
     });
 
+    cardParts.forEach(function (x) {
+      var te = (spentBy.env[x.env] = spentBy.env[x.env] || {});
+      te[x.date] = r2((te[x.date] || 0) + x.amount);
+    });
+
     var byMonth = {};
+    var visaLeft = {};
+    var visaHeld = {};
     var envCarry = {};
     var acctCarry = {};
     months.forEach(function (month) {
@@ -432,6 +543,37 @@
         totalAcct += o.left;
       });
 
+      if (card && visaOn(data, month)) {
+        ix.envs.forEach(function (e) {
+          if (!shareable(e)) return;
+          var o = envOut[e.id];
+          var share = funded ? shareOf(data, month, e.id, o.budget) : 0;
+          var carry = visaLeft[e.id] || 0;
+          var held = visaHeld[e.id] || 0;
+          var used = (charged[month] || {})[e.id] || 0;
+          var moved = (sent[month] || {})[e.id] || 0;
+          /* when a share stops, what was not sent to the card goes back to cash; a bill keeps nothing back */
+          if (funded && carry > 0 && held > 0 && (e.kind === "bill" || !share)) {
+            var back = Math.min(carry, held);
+            held = r2(held - back);
+            carry = r2(carry - back);
+          }
+          held = r2(held + share - moved);
+          /* more moved than was reserved pays off what was overspent before */
+          if (carry < 0 && held < 0) {
+            var pay = Math.min(-carry, -held);
+            carry = r2(carry + pay);
+            held = r2(held + pay);
+          }
+          var left = r2(carry + share - used);
+          visaLeft[e.id] = left;
+          visaHeld[e.id] = held;
+          if (!share && !carry && !used && !moved && !held) return;
+          o.visa = { share: share, carry: carry, charged: used, moved: moved, left: left, held: Math.max(0, held), early: Math.max(0, -held), cash: r2(o.left - Math.max(0, held)) };
+          o.total = r2(o.left - held + left);
+        });
+      }
+
       /* into next month: bills hand what is left to Remaining; the rest keep theirs */
       envCarry = {};
       var toRemaining = 0;
@@ -443,7 +585,10 @@
             envOut[e.id].billOver = r2(-bl);
             issues.push({ kind: "bill-over", month: month, env: e.id, over: r2(-bl) });
           }
-          toRemaining += bl;
+          /* money reserved for the card stays in the bill's account */
+          var keep = envOut[e.id].visa ? envOut[e.id].visa.held : 0;
+          if (keep) envCarry[e.id] = keep;
+          toRemaining += bl - keep;
         } else envCarry[e.id] = envOut[e.id].left;
       });
       if (ix.remaining) envCarry[ix.remaining] = (envCarry[ix.remaining] || 0) + toRemaining;
@@ -473,6 +618,8 @@
       index: ix,
       issues: issues,
       spentBy: spentBy,
+      card: card,
+      unsorted: unsorted,
       reserves: reserveBalances(data),
     };
   }
@@ -580,6 +727,7 @@
     var start = ix.settings.start_month || "";
     var out = [];
     var subs = subsByEnv(data);
+    var card = visaCard(ix);
     (data.months || []).forEach(function (mrow) {
       /* closed months too: a bill that fell due before the month was closed still happened */
       if (mrow.status !== "open" && mrow.status !== "closed") return;
@@ -589,6 +737,11 @@
       (data.budgets || []).forEach(function (x) {
         if (x.month === month) b[x.env] = num(x.amount);
       });
+      /* an envelope whose Visa share covers what posts by itself is posted on the card */
+      function postAcct(envId, amount) {
+        var covered = card && visaOn(data, month) && amount > 0 && shareOf(data, month, envId, b[envId]) >= r2(amount);
+        return covered ? card.acct : homeOf(ix, envId) || "";
+      }
       ix.envs.forEach(function (e) {
         /* an envelope with a subscriptions list posts each one on its own day, not the whole envelope */
         if (subs[e.id]) {
@@ -599,7 +752,7 @@
             if (!sd || sd > today) return;
             var sid = subId(month, sub.id);
             if (existing(sid)) return;
-            out.push({ id: sid, date: sd, env: e.id, acct: homeOf(ix, e.id) || "", amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id });
+            out.push({ id: sid, date: sd, env: e.id, acct: postAcct(e.id, subsMonthly(subs[e.id]).monthly), amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id });
           });
           return;
         }
@@ -613,12 +766,14 @@
         /* only a payment that is this bill counts: labelled Bill, kind bill, or within 1 of the budget */
         var paid = (data.payments || []).some(function (p) {
           if (p.del || p.kind === "opening") return false;
+          /* a card charge sorted to this bill is the bill */
+          if (card && visaOn(data, month) && monthOf(dateOf(p)) === month && visParts(p.vis, num(p.amount)).some(function (x) { return x.env === e.id; })) return true;
           var pe = findEnv(ix, p.env);
           if (!pe || pe.id !== e.id || monthOf(dateOf(p)) !== month) return false;
           return p.label === "Bill" || p.kind === "bill" || Math.abs(num(p.amount) - amount) <= 1;
         });
         if (paid) return;
-        out.push({ id: id, date: date, env: e.id, acct: homeOf(ix, e.id) || "", amount: amount, label: "Bill", note: "", kind: "bill", source: "auto" });
+        out.push({ id: id, date: date, env: e.id, acct: postAcct(e.id, amount), amount: amount, label: "Bill", note: "", kind: "bill", source: "auto" });
       });
     });
     return out;
@@ -839,27 +994,29 @@
         if (e.kind !== "spending" || e.active === "no") return;
         var o = mo.env[e.id];
         if (!o) return;
-        var avail = r2(o.carry + o.opening + o.budget + o.moved + o.received);
-        if (avail < 0.005 && o.spent < 0.005 && o.left > -0.005) return;
+        var left = leftOf(o);
+        var spent = spentOf(o);
+        var avail = o.visa ? r2(left + spent) : r2(o.carry + o.opening + o.budget + o.moved + o.received);
+        if (avail < 0.005 && spent < 0.005 && left > -0.005) return;
         var byDay = (built.spentBy && built.spentBy.env[e.id]) || {};
         var todaySpent = Math.max(0, byDay[today] || 0);
-        var before = o.spent - todaySpent;
+        var before = spent - todaySpent;
         var done = elapsed - 1;
-        var perDay = done > 0 ? Math.max(0, before) / done : Math.max(0, o.spent);
+        var perDay = done > 0 ? Math.max(0, before) / done : Math.max(0, spent);
         var capDay = num(e.daily_cap);
         var hasCap = capDay > 0;
         var evenDay = Math.max(0, avail) / total;
         var useCap = hasCap ? capDay : evenDay;
         var future = Math.max(0, daysLeft - 1);
-        var atPace = r2(o.left - Math.max(0, perDay - todaySpent) - perDay * future);
-        var atCap = r2(o.left - Math.max(0, useCap - todaySpent) - useCap * future);
+        var atPace = r2(left - Math.max(0, perDay - todaySpent) - perDay * future);
+        var atCap = r2(left - Math.max(0, useCap - todaySpent) - useCap * future);
         if (daysLeft === 0) {
-          atPace = o.left;
-          atCap = o.left;
+          atPace = left;
+          atCap = left;
         }
         if (atPace < 0) pace += atPace;
         if (atCap < 0) cap += atCap;
-        items.push({ env: e.id, name: e.name, left: o.left, avail: avail, spent: o.spent, spentToday: r2(todaySpent), perDay: r2(perDay), capDay: r2(useCap), hasCap: hasCap, atPace: atPace, atCap: atCap });
+        items.push({ env: e.id, name: e.name, left: left, cash: o.visa ? o.visa.cash : null, avail: avail, spent: spent, spentToday: r2(todaySpent), perDay: r2(perDay), capDay: r2(useCap), hasCap: hasCap, atPace: atPace, atCap: atCap });
       });
     }
     return { month: month, today: today, daysLeft: daysLeft, days: total, elapsed: elapsed, items: items, overflowCap: r2(cap), overflowPace: r2(pace) };
@@ -965,6 +1122,14 @@
       card += c.open;
       cardClosed += c.closed;
     });
+    var mo = built.byMonth[month];
+    if (mo && card > 0) {
+      var sorted = 0;
+      Object.keys(mo.env).forEach(function (id) {
+        if (mo.env[id].visa) sorted += mo.env[id].visa.charged;
+      });
+      card = Math.max(0, r2(card - sorted));
+    }
     var planned = 0;
     var plannedItems = [];
     ((data && data.purchases) || []).forEach(function (p) {
@@ -1070,7 +1235,8 @@
       if (end < -0.005) short.push({ env: it.env, name: it.name, need: r2(-end) });
       else {
         var skip = e.no_sweep === "yes" || /\bcar\b/i.test(e.name || "") || /^car/i.test(e.id || "");
-        var give = Math.floor(end);
+        /* an unspent Visa share is room on the card, not money that can be moved */
+        var give = Math.floor(it.cash === null ? end : Math.min(end, it.cash));
         if (!skip && give >= 1) spare.push({ env: it.env, name: it.name, spare: give });
       }
     });
@@ -1099,7 +1265,128 @@
     return { spare: spare, short: short, moves: moves, daysLeft: fc.daysLeft };
   }
 
+  /* what is owed on the card now, by the books */
+  function visaOwed(built, month) {
+    var c = built.card;
+    var mo = built.byMonth[month];
+    if (!c || !mo) return 0;
+    var avail = Math.min(mo.env[c.env] ? mo.env[c.env].left : c.limit, mo.acct[c.acct] ? mo.acct[c.acct].left : c.limit);
+    return Math.max(0, r2(c.limit - avail));
+  }
+
+  /*
+   * Payday: what to move to the card, per envelope and source account. Each
+   * envelope gives what is reserved for the card (this share included) plus
+   * what it overspent before, and never more in total than the card owes.
+   */
+  function visaList(data, built, month) {
+    var mo = built.byMonth[month];
+    var ix = built.index;
+    var out = { owed: visaOwed(built, month), rows: [], early: [], total: 0, beyond: 0, stays: 0 };
+    if (!built.card || !mo || !visaOn(data, month)) return out;
+    var list = [];
+    ix.envs.forEach(function (e) {
+      var o = mo.env[e.id];
+      if (!o || !o.visa) return;
+      if (o.visa.early > 0.005) out.early.push({ env: e.id, amount: o.visa.early });
+      var over = Math.max(0, -o.visa.carry);
+      var want = r2(o.visa.held + over);
+      if (want >= 0.005) list.push({ env: e.id, want: want, amount: 0, over: over, budget: o.budget });
+    });
+    /* when the card owes less than the list: what was really overspent goes first, then the rest in order */
+    var room = out.owed;
+    function give(x, up) {
+      var add = r2(Math.max(0, Math.min(up - x.amount, room)));
+      x.amount = r2(x.amount + add);
+      room = r2(room - add);
+    }
+    list.forEach(function (x) { give(x, x.over); });
+    list.forEach(function (x) { give(x, x.want); });
+    var wanted = 0;
+    list.forEach(function (x) {
+      wanted = r2(wanted + x.want);
+      out.total = r2(out.total + x.amount);
+      out.rows.push({ env: x.env, want: x.want, amount: x.amount, over: x.over, from: sourcesOf(data, ix, month, x.env, x.budget, x.amount) });
+    });
+    out.stays = r2(wanted - out.total);
+    out.beyond = Math.max(0, r2(out.owed - wanted));
+    return out;
+  }
+
+  /* which of the envelope's accounts the share comes from: its home first, then its fixed splits */
+  function sourcesOf(data, ix, month, envId, budget, amount) {
+    var home = homeOf(ix, envId);
+    var parts = spread(ix, envId, budget);
+    var caps = [parts.pop()].concat(parts);
+    var moved = {};
+    (data.moves || []).forEach(function (m) {
+      if (!m.del && m.vshare === "yes" && m.from_env === envId && monthOf(dateOf(m)) === month) moved[m.from_acct] = (moved[m.from_acct] || 0) + num(m.amount);
+    });
+    var out = [];
+    var need = amount;
+    caps.forEach(function (c) {
+      var take = r2(Math.min(need, Math.max(0, c.amount - (moved[c.acct] || 0))));
+      if (take > 0) out.push({ acct: c.acct, amount: take });
+      need = r2(need - take);
+    });
+    if (need > 0.004) {
+      var h = out.filter(function (x) { return x.acct === home; })[0];
+      if (h) h.amount = r2(h.amount + need);
+      else out.push({ acct: home, amount: need });
+    }
+    return out;
+  }
+
+  /*
+   * Charges made after this cycle's payment to the card, on or before the
+   * closing day, sit on the statement that is just closing.
+   */
+  function visaClosing(data, built, month) {
+    var c = built.card;
+    if (!c || !visaOn(data, month)) return null;
+    var start = range(month).start;
+    var cut = start.slice(0, 8) + pad(c.day);
+    if (cut < start) return null;
+    var paid = (data.moves || [])
+      .filter(function (m) { return !m.del && m.to_env === c.env && monthOf(dateOf(m)) === month; })
+      .map(dateOf)
+      .sort()[0];
+    if (!paid || paid > cut) return null;
+    var sum = 0;
+    (data.payments || []).forEach(function (p) {
+      var d = dateOf(p);
+      if (d < paid || d > cut || !cardCharge(built.index, c, p)) return;
+      sum += num(p.amount);
+    });
+    var amount = r2(Math.min(sum, visaOwed(built, month)));
+    if (amount < 0.005) return null;
+    var next = addMonths(cut.slice(0, 7), 1);
+    return { amount: amount, cut: cut, due: next + "-" + pad(c.day) };
+  }
+
+  /* what an envelope has left and has spent, the card side included */
+  function leftOf(o) {
+    return o.visa ? o.total : o.left;
+  }
+
+  function spentOf(o) {
+    return o.visa ? r2(o.spent + o.visa.charged) : o.spent;
+  }
+
   var Calc = {
+    VISA_FROM: VISA_FROM,
+    visaCard: visaCard,
+    visaOn: visaOn,
+    shareable: shareable,
+    shareRow: shareRow,
+    shareOf: shareOf,
+    visParts: visParts,
+    cardCharge: cardCharge,
+    visaOwed: visaOwed,
+    visaList: visaList,
+    visaClosing: visaClosing,
+    leftOf: leftOf,
+    spentOf: spentOf,
     KINDS: KINDS,
     ymd: ymd,
     monthOf: monthOf,

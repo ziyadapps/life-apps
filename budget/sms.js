@@ -441,13 +441,19 @@
 
       case "bill": {
         if (fromNum && !src && !srcIgnored) return link(fromNum);
+        var onCard = src && src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
         var be = memory[memoryKey("biller", "", p.biller)];
         var e = be ? envs.filter(function (x) { return x.id === be; })[0] : billerEnv(p.biller, envs);
+        if (onCard) {
+          var posted = e && (ctx.payments || []).filter(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; })[0];
+          if (posted) return { status: "update", ref: posted.id, amount: amount, was: Number(posted.amount), env: e.id, fix: { acct: src.id } };
+          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        }
         if (!e) return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("biller", "", p.biller), what: p.biller };
         if (e.kind === "bill") {
           var bid = Calc.billId(month, e.id);
           var existing = (ctx.payments || []).filter(function (x) { return x.id === bid && !x.del; })[0];
-          if (existing) return { status: "update", ref: bid, amount: amount, was: Number(existing.amount), env: e.id };
+          if (existing) return { status: "update", ref: bid, amount: amount, was: Number(existing.amount), env: e.id, fix: paidElsewhere(ctx, existing, src, month) };
           return { status: "post", payment: Object.assign(payment(sms, src, e.id, amount, date, p.biller, "bill"), { id: bid }) };
         }
         return { status: "post", payment: payment(sms, src, e.id, amount, date, p.biller, "spend") };
@@ -468,9 +474,14 @@
         var held = envs.filter(function (x) { return x.home_acct === src.id && x.kind !== "remaining" && x.active !== "no"; });
         var heldIds = held.map(function (x) { return x.id; });
 
+        /* from the first Visa cycle a card charge is never placed by its shop: it waits in Not sorted */
+        var card = src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+
         /* a subscription on the list */
         if (dir === "spend") {
           var sub = matchSub(p.merchant, ctx.subs || [], memory);
+          /* on the card it has to be about the listed price too, so another purchase from the same shop is not taken for it */
+          if (sub && card && Math.abs(amount - Number(sub.amount)) > Math.max(1, Number(sub.amount) * 0.05)) sub = null;
           if (sub) {
             /* the whole envelope was paid in one go this month, before the list existed */
             var bulk = Calc.billId(month, sub.env);
@@ -478,7 +489,7 @@
             var sid = "sub-" + month + "-" + sub.id;
             var sp = (ctx.payments || []).filter(function (x) { return x.id === sid && !x.del; })[0];
             var flag = same(sub.amount, amount) ? "" : "price";
-            if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag };
+            if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag, fix: card ? { acct: src.id, env: sub.env, vis: "" } : paidElsewhere(ctx, sp, src, month) };
             return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
           }
         }
@@ -491,20 +502,21 @@
           var inAcct = x.acct === src.id || heldIds.indexOf(x.env) >= 0 || x.source === "car";
           return inAcct && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
         })[0];
-        if (found) return { status: "match", ref: found.id };
+        /* a fill-up logged in Car from another account but paid with the card moves to the card */
+        if (found) return { status: "match", ref: found.id, fix: card && found.source === "car" && found.acct !== src.id ? { acct: src.id } : undefined };
 
         /* a Household trip paid with this account's card */
         var trip = (ctx.trips || []).filter(function (tr) {
-          return tr.status === "done" && tr.budget !== "skipped" && same(tr.total, amount) && near(tr.date, date, 1) && (heldIds.indexOf(tr.env) >= 0 || !tr.env);
+          return tr.status === "done" && tr.budget !== "skipped" && same(tr.total, amount) && near(tr.date, date, 1) && (card || heldIds.indexOf(tr.env) >= 0 || !tr.env);
         })[0];
         if (trip) {
-          if (trip.budget === "posted") return { status: "match", ref: trip.budget_ref };
-          var tenv = trip.env && heldIds.indexOf(trip.env) >= 0 ? trip.env : heldIds.length === 1 ? heldIds[0] : "";
+          if (trip.budget === "posted") return { status: "match", ref: trip.budget_ref, fix: card ? { acct: src.id } : undefined };
+          var tenv = trip.env && (card || heldIds.indexOf(trip.env) >= 0) ? trip.env : heldIds.length === 1 ? heldIds[0] : "";
           if (tenv) return { status: "match", ref: "trip-" + trip.id, postTrip: { trip: trip.id, env: tenv, acct: src.id } };
         }
 
         /* learned before */
-        var mem = memory[memoryKey("merchant", src.id, p.merchant)];
+        var mem = card ? null : memory[memoryKey("merchant", src.id, p.merchant)];
         if (mem && envs.some(function (x) { return x.id === mem; })) {
           return { status: "post", payment: payment(sms, src, mem, dir === "income" ? -amount : amount, date, p.merchant, dir) };
         }
@@ -520,6 +532,12 @@
       }
     }
     return { status: "unread" };
+  }
+
+  /* something posted on the card that the bank says was paid from another account */
+  function paidElsewhere(ctx, row, src, month) {
+    if (!src || !ctx.card || row.acct !== ctx.card || src.id === ctx.card || !(ctx.visaOn && ctx.visaOn(month))) return undefined;
+    return { acct: src.id };
   }
 
   function hoursSince(ts, now) {
