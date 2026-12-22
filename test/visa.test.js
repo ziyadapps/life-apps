@@ -338,22 +338,18 @@ test("a remembered shop never places a Visa charge once shares run", function ()
   assert.strictEqual(r.payment.env, "dining", "December: as today");
 });
 
-test("card message for a subscription posted from its own account: one payment, moved to the card", function () {
+test("a subscription paid from another card than usual asks; one set to the Visa matches it", function () {
   var d = books();
   d.subs = [{ id: "m1", env: "subs", name: "Music", amount: 15, day: 28, every: "month", merchant: "Spotify" }];
   share(d, "mine", 60, "2027-01");
   d.payments.push({ id: "sub-2027-01-m1", date: "2026-12-28", env: "subs", acct: "digital", amount: 15, source: "auto", sub: "m1" });
   var r = Sms.decide({ id: "a" }, buy(15, "Spotify", "2026-12-28"), ctx(d));
-  assert.strictEqual(r.status, "update");
-  assert.deepStrictEqual(r.fix, { acct: "visa", env: "subs", vis: "" });
-  r = Sms.decide({ id: "a" }, buy(240, "Spotify", "2026-12-28"), ctx(d));
-  assert.strictEqual(r.status, "post", "another purchase from the same shop is not the subscription");
-  assert.strictEqual(r.payment.env, "visa");
-  /* posted on the card, then the bank says it came from the digital card */
+  assert.strictEqual(r.status, "post");
+  assert.strictEqual(r.payment.env, "visa", "Not sorted, where he says what it was");
   d.payments[d.payments.length - 1].acct = "visa";
-  d.accounts[3].sms = "1111";
-  r = Sms.decide({ id: "a" }, buy(15, "Spotify", "2026-12-28", "purchase", "1111"), ctx(d));
-  assert.deepStrictEqual(r.fix, { acct: "digital" });
+  r = Sms.decide({ id: "a" }, buy(15, "Spotify", "2026-12-28"), ctx(d));
+  assert.strictEqual(r.status, "update");
+  assert.strictEqual(r.ref, "sub-2027-01-m1");
 });
 
 test("a fill-up or a Household trip paid by Visa is one payment on the card", function () {
@@ -450,6 +446,7 @@ test("fix 10: from January a card charge is never placed by its shop, even befor
   assert.strictEqual(r.payment.env, "visa");
   r = Sms.decide({ id: "b" }, buy(240, "Spotify", "2026-12-28"), ctx(d, { memory: mem }));
   assert.strictEqual(r.payment.env, "visa", "same shop, another price");
+  d.subs[0].acct = "visa";
   r = Sms.decide({ id: "c" }, buy(15, "Spotify", "2026-12-28"), ctx(d, { memory: mem }));
   assert.strictEqual(r.payment.env, "subs", "the listed subscription is still placed");
   var bill = buy(150, "", "2026-12-28", "bill");
@@ -628,6 +625,153 @@ test("22: the month after, money left in the paying account is not sent again", 
   record(d, C.visaSendMoves(q, "2027-02", "salary"), "2027-01-25");
   record(d, C.visaPayMoves(d, C.build(d, "2027-01-25"), "2027-02", q), "2027-01-25");
   noNegative(snapshot(d, "2027-01-25"), "February");
+});
+
+/* ---- a second charge from the same subscription --------------------- */
+
+function subBooks() {
+  var d = books();
+  d.accounts[3].sms = "1111";
+  d.subs = [
+    { id: "ai", env: "subs", name: "Assistant", amount: 90, day: 18, every: "month", merchant: "Anthropic" },
+    { id: "a1", env: "subs", name: "Small", amount: 4, day: 12, every: "month", merchant: "APPLE.COM" },
+    { id: "a2", env: "subs", name: "Cloud", amount: 13, day: 21, every: "month", merchant: "APPLE.COM" },
+  ];
+  return d;
+}
+
+test("a payment a bank message already confirmed is never overwritten", function () {
+  var d = subBooks();
+  d.payments.push({ id: "sub-2026-12-ai", date: "2026-12-18", env: "subs", acct: "digital", amount: 90, source: "auto", sub: "ai" });
+  var taken = { "sub-2026-12-ai": 1 };
+  var r = Sms.decide({ id: "b" }, buy(360, "Anthropic", "2026-12-22"), ctx(d, { linked: taken }));
+  assert.strictEqual(r.status, "post", "December, on the card: its own payment there");
+  assert.strictEqual(r.payment.id, "sms-b");
+  assert.strictEqual(r.payment.acct, "visa");
+  r = Sms.decide({ id: "c" }, buy(90, "Anthropic", "2026-12-22", "purchase", "1111"), ctx(d, { linked: taken }));
+  assert.notStrictEqual(r.status, "update", "same price, same card, still another charge");
+  d.payments.push({ id: "sub-2027-01-ai", date: "2027-01-18", env: "subs", acct: "visa", amount: 90, source: "auto", sub: "ai" });
+  d.subs[0].acct = "visa";
+  r = Sms.decide({ id: "e" }, buy(90, "Anthropic", "2027-01-19"), ctx(d, { linked: { "sub-2027-01-ai": 1 } }));
+  assert.strictEqual(r.status, "post");
+  assert.strictEqual(r.payment.env, "visa", "from January: Not sorted");
+});
+
+test("another card or a clearly different price asks", function () {
+  var d = subBooks();
+  d.payments.push({ id: "sub-2026-12-ai", date: "2026-12-18", env: "subs", acct: "digital", amount: 90, source: "auto", sub: "ai" });
+  var r = Sms.decide({ id: "a" }, buy(360, "Anthropic", "2026-12-22", "purchase", "1111"), ctx(d));
+  assert.strictEqual(r.status, "review");
+  assert.strictEqual(r.sub, "ai");
+  r = Sms.decide({ id: "a" }, buy(90, "Anthropic", "2026-12-18"), ctx(d));
+  assert.strictEqual(r.status, "review", "right price, other card");
+  r = Sms.decide({ id: "a" }, buy(92, "Anthropic", "2026-12-18", "purchase", "1111"), ctx(d));
+  assert.strictEqual(r.status, "update");
+  assert.strictEqual(r.flag, "price");
+});
+
+test("one shop with two subscriptions: the nearest price", function () {
+  var d = subBooks();
+  var r = Sms.decide({ id: "a" }, buy(13, "APPLE.COM/BILL", "2026-12-21", "purchase", "1111"), ctx(d));
+  assert.strictEqual(r.payment.id, "sub-2026-12-a2");
+});
+
+test("Paid with: posts on that account from January, once", function () {
+  var d = subBooks();
+  d.subs[0].acct = "visa";
+  var dec = C.duePosts(d, "2026-12-24", function () { return null; });
+  dec.filter(function (x) { return x.sub === "ai" && x.id.indexOf("2026-12") > 0; }).forEach(function (x) { assert.strictEqual(x.acct, "digital", "December as before"); });
+  var jan = C.duePosts(d, "2027-01-20", function () { return null; }).filter(function (x) { return x.id === "sub-2027-01-ai"; })[0];
+  assert.strictEqual(jan.acct, "visa");
+  d.payments.push(jan);
+  var r = Sms.decide({ id: "a" }, buy(90, "Anthropic", "2027-01-18"), ctx(d));
+  assert.strictEqual(r.status, "update");
+});
+
+test("an international charge takes the total due, fees included", function () {
+  ["إجمالي المبلغ المستحق: SAR 191.80", "اجمالي المبلغ المستحق SAR 191.80", "إجمالي المبلغ المستحق: 191.80 SAR", "الإجمالي المستحق:191.80", "إجمالي المبلغ: ١٩١٫٨٠ ر.س"].forEach(function (line) {
+    var p = Sms.read("شراء انترنت\nبطاقة:9999\nمبلغ: USD 50.00\nالمبلغ: SAR 187.50\nالرسوم: SAR 4.30\n" + line + "\nلدى:ANTHROPIC\n22/12/26", "AlRajhiBank", "2026-12-22");
+    assert.strictEqual(p.amount, 191.80, line);
+  });
+  var plain = Sms.read("شراء\nبطاقة:9999\nمبلغ: SAR 45.00\nلدى:SHOP\n22/12/26", "AlRajhiBank", "2026-12-22");
+  assert.strictEqual(plain.amount, 45);
+});
+
+test("the bank's international wording: total due, and the card told apart by its digits", function () {
+  var d = subBooks();
+  function msg(card, tail, sar, fee, total, unit) {
+    return "شراء دولي\nبطاقة:" + card + " ;" + tail + "\nمبلغ: 11.00 USD(" + sar + " ريال)\nلدى:ANTHROPIC\nرسوم وضريبة: " + fee + "\nسعر الصرف~ 3.750000\n" + unit + "\nدولة:USA\nرصيد: 500.00 SAR\n18-12-2026 14:00";
+  }
+  var a = Sms.read(msg("1111", "فيزا", "41.25", "0.95", 0, "اجمالي المبلغ المستحق: 42.20"), "AlRajhiBank", "2026-12-18");
+  assert.strictEqual(a.amount, 42.2);
+  assert.deepStrictEqual(a.from, ["1111"]);
+  var b = Sms.read(msg("9999", "فيزا-ابل باي", "161.00", "3.70", 0, "إجمالي المبلغ المستحق: 164.70 SAR"), "AlRajhiBank", "2026-12-22");
+  assert.strictEqual(b.amount, 164.7);
+  assert.deepStrictEqual(b.from, ["9999"]);
+  d.subs[0].amount = 42;
+  var first = Sms.decide({ id: "a" }, a, ctx(d));
+  assert.strictEqual(first.payment.acct, "digital");
+  assert.strictEqual(first.payment.amount, 42.2);
+  d.payments.push(first.payment);
+  var second = Sms.decide({ id: "b" }, b, ctx(d, { linked: { "sub-2026-12-ai": 1 } }));
+  assert.strictEqual(second.status, "post");
+  assert.strictEqual(second.payment.acct, "visa");
+  assert.strictEqual(second.payment.id, "sms-b");
+});
+
+/* ---- round 2 ------------------------------------------------------ */
+
+test("a payment he added by hand first: the message matches it, never posts a second", function () {
+  var d = subBooks();
+  d.subs[0].acct = "visa";
+  d.payments.push({ id: "h1", date: "2027-01-22", env: "subs", acct: "visa", amount: 90, kind: "spend", source: "app" });
+  var r = Sms.decide({ id: "a" }, buy(90, "Anthropic", "2027-01-22"), ctx(d));
+  assert.deepStrictEqual([r.status, r.ref], ["match", "h1"]);
+  d.payments[d.payments.length - 1].amount = 450;
+  r = Sms.decide({ id: "a" }, buy(450, "Anthropic", "2027-01-22"), ctx(d));
+  assert.deepStrictEqual([r.status, r.ref], ["match", "h1"], "a clearly different price too");
+});
+
+test("a subscription charge sorted by hand before it posts is not posted again", function () {
+  var d = subBooks();
+  function posted(id) { return C.duePosts(d, "2027-01-23", function () { return null; }).filter(function (x) { return x.id === id; }).length; }
+  d.payments.push({ id: "sms-x", date: "2027-01-22", env: "visa", acct: "visa", amount: 450, kind: "spend", source: "sms", note: "ANTHROPIC", vis: "subs" });
+  assert.strictEqual(posted("sub-2027-01-ai"), 0, "sorted to Subscriptions in Not sorted");
+  assert.strictEqual(posted("sub-2027-01-a2"), 1, "the others still post");
+  d.payments[d.payments.length - 1] = { id: "sms-x", date: "2027-01-22", env: "subs", acct: "digital", amount: 450, kind: "spend", source: "sms", note: "ANTHROPIC" };
+  assert.strictEqual(posted("sub-2027-01-ai"), 0, "logged from its message");
+  d.payments[d.payments.length - 1].note = "a book";
+  assert.strictEqual(posted("sub-2027-01-ai"), 1, "something else from that envelope");
+  d.payments.pop();
+  d.payments.push({ id: "sms-y", date: "2027-01-10", env: "visa", acct: "visa", amount: 40, kind: "spend", source: "sms", note: "APPLE.COM/BILL", vis: "subs" });
+  assert.strictEqual(posted("sub-2027-01-a1") + posted("sub-2027-01-a2"), 1, "one charge stands for one subscription");
+});
+
+test("a share unticked and ticked again on the Visa list is not paid a second time on payday", function () {
+  var d = books();
+  share(d, "mine", 500, "2027-01");
+  var p = plan(d);
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  var end = snapshot(d);
+  /* Visa list: untick (the payday move goes), tick again from where the money is */
+  d.moves = d.moves.filter(function (m) { return !(String(m.id).indexOf("vp2-") === 0 && m.from_env === "mine"); });
+  C.visaList(d, C.build(d, "2026-12-24"), "2027-01").rows.forEach(function (row) {
+    row.from.forEach(function (f, i) { d.moves.push({ id: "vs-" + i + "-" + f.acct, date: "2026-12-24", from_env: row.env, from_acct: f.acct, to_env: "visa", to_acct: "visa", amount: f.amount, vshare: "yes" }); });
+  });
+  /* payday screen: untick Pay the Visa, tick it again */
+  d.moves = d.moves.filter(function (m) { return String(m.id).indexOf("vp2-") !== 0; });
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  assert.deepStrictEqual(snapshot(d), end);
+});
+
+test("an envelope is named as old money in the paying account only if it really has some there", function () {
+  var d = books();
+  /* net nothing between the paying account and savings, with its real money in its own account */
+  d.moves.push({ id: "x", date: "2026-12-05", from_env: "mine", from_acct: "save", to_env: "mine", to_acct: "second", amount: 88 });
+  d.payments.push({ id: "in", date: "2026-12-06", env: "mine", acct: "wallet", amount: -200, kind: "income" });
+  share(d, "dining", 100, "2027-01");
+  assert.ok(plan(d).beforeEnvs.indexOf("mine") < 0, JSON.stringify(plan(d).beforeEnvs));
 });
 
 T.run("visa.test.js");

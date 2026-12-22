@@ -716,6 +716,20 @@
     return date;
   }
 
+  /* the account a subscription is expected to be paid from in a month */
+  function subAcct(data, month, sub) {
+    if (month >= VISA_FROM && sub.acct) return sub.acct;
+    var ix = index(data);
+    var card = visaCard(ix);
+    if (card && visaOn(data, month)) {
+      var list = subsByEnv(data)[sub.env] || [];
+      var budget = (data.budgets || []).filter(function (x) { return !x.del && x.month === month && x.env === sub.env; })[0];
+      var monthly = subsMonthly(list).monthly;
+      if (monthly > 0 && shareOf(data, month, sub.env, budget ? num(budget.amount) : 0) >= monthly) return card.acct;
+    }
+    return homeOf(ix, sub.env) || "";
+  }
+
   function subId(month, subIdValue) {
     return "sub-" + month + "-" + subIdValue;
   }
@@ -766,12 +780,32 @@
         if (subs[e.id]) {
           /* a month already paid in one payment (before the list existed) is left as it is */
           if (existing(billId(month, e.id))) return;
+          /* a charge he sorted or typed before the subscription posted stands for it: one charge, one subscription */
+          var stands = {};
+          if (month >= VISA_FROM) {
+            (data.payments || []).forEach(function (p) {
+              if (p.del || (p.source !== "sms" && p.source !== "app") || monthOf(dateOf(p)) !== month) return;
+              var pe = findEnv(ix, p.env);
+              if (!(pe && pe.id === e.id) && !visParts(p.vis, num(p.amount)).some(function (x) { return x.env === e.id; })) return;
+              var said = (String(p.note || "") + " " + String(p.label || "")).toLowerCase();
+              var best = subs[e.id]
+                .filter(function (s) {
+                  if (stands[s.id] || existing(subId(month, s.id))) return false;
+                  return Math.abs(num(p.amount) - num(s.amount)) < 0.01 || [s.merchant, s.name].some(function (w) { return w && said.indexOf(String(w).toLowerCase()) >= 0; });
+                })
+                .sort(function (a, b) { return Math.abs(num(a.amount) - num(p.amount)) - Math.abs(num(b.amount) - num(p.amount)); })[0];
+              if (best) stands[best.id] = true;
+            });
+          }
           subs[e.id].forEach(function (sub) {
+            if (stands[sub.id]) return;
+            /* "Paid with" on the subscription wins, from the first Visa cycle */
+            var own = month >= VISA_FROM && sub.acct;
             var sd = subDate(month, sub);
             if (!sd || sd > today) return;
             var sid = subId(month, sub.id);
             if (existing(sid)) return;
-            out.push({ id: sid, date: sd, env: e.id, acct: postAcct(e.id, subsMonthly(subs[e.id]).monthly), amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id });
+            out.push({ id: sid, date: sd, env: e.id, acct: own || postAcct(e.id, subsMonthly(subs[e.id]).monthly), amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id });
           });
           return;
         }
@@ -1354,7 +1388,8 @@
           p = out[m.from_env] = out[m.from_env] || { acct: m.to_acct, amount: 0 };
           p.acct = m.to_acct;
           p.amount = r2(p.amount + num(m.amount));
-        } else if (p && m.to_env === cardEnv && m.from_acct === p.acct) {
+        } else if (p && m.from_acct === p.acct && (m.to_env === cardEnv || m.to_acct !== p.acct || m.to_env !== m.from_env)) {
+          /* paid to the card, or moved on by hand: no longer waiting */
           p.amount = r2(Math.max(0, p.amount - num(m.amount)));
         }
       });
@@ -1494,7 +1529,10 @@
     var parkedHere = Object.keys(there).reduce(function (s, env) { return r2(s + waiting(env)); }, 0);
     var before = mo.acct[pay] ? Math.max(0, r2(mo.acct[pay].carry + mo.acct[pay].opening - parkedHere)) : 0;
     var beforeEnvs = ix.envs.filter(function (e) {
-      return mo.env[e.id] && mo.env[e.id].carry > 0.005 && (mo.holds[e.id + "|" + pay] || 0) > 0.005 && waiting(e.id) <= 0.004;
+      /* what it has there, less what it is short of elsewhere: two halves of one split cancel out */
+      var atPay = mo.holds[e.id + "|" + pay] || 0;
+      Object.keys(mo.holds).forEach(function (k) { if (k.indexOf(e.id + "|") === 0 && k !== e.id + "|" + pay) atPay += Math.min(0, mo.holds[k]); });
+      return mo.env[e.id] && mo.env[e.id].carry > 0.005 && atPay > 0.005 && waiting(e.id) <= 0.004;
     }).map(function (e) { return e.id; });
 
     return {
@@ -1558,6 +1596,12 @@
       /* not sent on yet, the books still count the card's line as paid */
       if (direct && x.kind === "visa") lineWaiting = r2(lineWaiting + x.amount);
     });
+    var waiting = parked(data, plan.cardEnv, month);
+    var byList = {};
+    Object.keys(live).forEach(function (id) {
+      var m = live[id];
+      if (m.vshare === "yes" && m.to_env === plan.cardEnv && id.indexOf("vp") !== 0 && monthOf(dateOf(m)) === month) byList[m.from_env + "|" + m.from_acct] = r2((byList[m.from_env + "|" + m.from_acct] || 0) + num(m.amount));
+    });
     var rank = { visa: 0, share: 1, rent: 2 };
     var room = r2(visaOwed(built, month) + lineWaiting);
     var out = [];
@@ -1565,10 +1609,13 @@
       .map(function (k) { return ready[k]; })
       .sort(function (a, b) { return rank[a.kind] - rank[b.kind]; })
       .forEach(function (x) {
-        var amount = r2(Math.min(x.amount, room));
+        var from = direct ? x.from : plan.payAcct;
+        /* what was since paid from the Visa list is not paid again: only the money still waiting goes */
+        var k = x.env + "|" + from;
+        var still = direct ? r2(x.amount - (byList[k] || 0)) : (waiting[x.env] && waiting[x.env].acct === from ? waiting[x.env].amount : 0);
+        var amount = r2(Math.min(x.amount, room, Math.max(0, still)));
         if (amount < 0.005) return;
         room = r2(room - amount);
-        var from = direct ? x.from : plan.payAcct;
         if (x.kind === "visa" && from === plan.cardAcct) return;
         out.push({ id: moveId("vp2", month, [x.env, x.from]), from_env: x.env, from_acct: from, to_env: plan.cardEnv, to_acct: plan.cardAcct, amount: amount, note: "Visa payday", vshare: x.kind === "share" ? "yes" : "", del: "" });
       });
@@ -1681,6 +1728,7 @@
     duePosts: duePosts,
     subDate: subDate,
     subId: subId,
+    subAcct: subAcct,
     subsByEnv: subsByEnv,
     subsMonthly: subsMonthly,
     transferSheet: transferSheet,

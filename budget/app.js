@@ -460,6 +460,14 @@
     return !doneList(m).length && !shareMoves(m).some(function (x) { return String(x.id).indexOf("vp") !== 0; });
   }
 
+  /* between the two card ticks the amounts are fixed: lowering a budget in them would leave an account short */
+  function lowerBlocked(m, envId, amount) {
+    var plan = m === S.model.current && !movesOf("vp2-" + m + "-").length ? frozenPlan(m) : null;
+    var budget = (S.data.budgets || []).filter(function (b) { return b.month === m && b.env === envId; })[0];
+    if (!plan || !plan.items.some(function (x) { return x.env === envId; }) || !(amount < Calc.num(budget && budget.amount))) return "";
+    return envName(envId) + " is part of a card payment you have not finished. Tick Pay the Visa on the payday screen, or untick everything there, then lower it.";
+  }
+
   function paidShort(m) {
     return movesOf("vp2-" + m + "-").length > 0;
   }
@@ -1382,6 +1390,9 @@
     }
     var advice = v && shareAdvice(id);
     if (advice) main.appendChild(h("p", { class: "note", id: "share-advice" }, advice));
+    /* money sent for the card that it did not need: say where it is */
+    var there = S.model.card && id !== S.model.card.env && visaLive() ? Calc.parked(S.data, S.model.card.env, M)[id] : null;
+    if (there && there.amount > 0.005 && (paidShort(M) || !movesOf("vp1-" + M + "-").length)) main.appendChild(h("p", { class: "note", id: "kept-at" }, money(there.amount) + " of this is in " + acctName(there.acct) + ": it was sent for the Visa and the card did not need it."));
 
     var rows = h("div", { class: "list" });
     if (o.carry || o.opening) rows.appendChild(kv("Brought forward", money((o.carry || 0) + (o.opening || 0))));
@@ -1439,6 +1450,11 @@
                       var n = readNumber(inp);
                       if (n === null || isNaN(n) || n < 0) {
                         msg.textContent = "Type an amount of 0 or more.";
+                        return;
+                      }
+                      var blocked = lowerBlocked(M, id, n);
+                      if (blocked) {
+                        msg.textContent = blocked;
                         return;
                       }
                       S.hub.put("budgets", { id: M + "_" + id, month: M, env: id, amount: n });
@@ -2245,6 +2261,8 @@
       });
       var s = readNumber(salary);
       if (bad || s === null || isNaN(s)) { msg.textContent = "Every amount needs to be a number of 0 or more."; return; }
+      var blocked = items.map(function (x) { return lowerBlocked(m, x.row.env, x.row.amount); }).filter(String)[0];
+      if (blocked) { msg.textContent = blocked; return; }
       if (s !== Calc.num(row.salary)) items.push({ table: "months", row: { id: m, salary: s } });
       S.hub.putMany(items);
       Kit.toast(Calc.monthLabel(m) + " saved");
@@ -3607,6 +3625,7 @@
     var every = select([{ value: "month", label: "Every month" }, { value: "year", label: "Every year" }], s.every || "month", { id: "sub-every" });
     var month = select(MONTHS.map(function (m, i) { return { value: String(i + 1), label: m }; }), s.month || "1", { id: "sub-month" });
     var merchant = h("input", { class: "field-input", type: "text", id: "sub-merchant", value: s.merchant || "", placeholder: "Optional, like NETFLIX", dir: "ltr" });
+    var paidWith = select([{ value: "", label: "The envelope's usual account" }].concat(acctOptions(false)), s.acct || "", { id: "sub-acct" });
     var active = select([{ value: "yes", label: "Active" }, { value: "no", label: "Stopped" }], s.active || "yes", { id: "sub-active" });
     main.appendChild(field("Name", name));
     main.appendChild(h("div", { class: "two" }, field("Amount", amount), field("Day it charges", day)));
@@ -3617,6 +3636,7 @@
     every.addEventListener("change", showMonth);
     showMonth();
     main.appendChild(field("Name in the bank message", merchant, "How it shows in the SMS. Leave it empty if the name is the same."));
+    main.appendChild(field("Paid with", paidWith, "Used from the January 2027 cycle."));
     main.appendChild(field("Status", active));
     var msg = errorLine();
     main.appendChild(msg);
@@ -3627,7 +3647,7 @@
       if (!nm) { msg.textContent = "Give it a name."; return; }
       if (n === null || isNaN(n) || n <= 0) { msg.textContent = "Type the amount, more than 0."; return; }
       if (d === null || isNaN(d) || d < 1 || d > 31) { msg.textContent = "The day is a day of the month, 1 to 31."; return; }
-      var row = { env: s.env, name: nm, amount: n, day: Math.round(d), every: every.value, month: every.value === "year" ? Number(month.value) : 0, merchant: merchant.value.trim(), active: active.value };
+      var row = { env: s.env, name: nm, amount: n, day: Math.round(d), every: every.value, month: every.value === "year" ? Number(month.value) : 0, merchant: merchant.value.trim(), active: active.value, acct: paidWith.value };
       if (!isNew) row.id = s.id;
       S.hub.put("subs", row);
       Kit.toast(nm + (isNew ? " added" : " saved"));
@@ -3690,6 +3710,7 @@
         ignore: smsIgnore(),
         memory: smsMemory(),
         subs: S.data.subs || [],
+        subAcct: function (sub, m) { return Calc.subAcct(S.data, m, sub); },
         payments: S.data.payments,
         trips: trips,
         others: others,
@@ -3753,6 +3774,14 @@
             if (d.note) row.what = d.note;
             break;
           case "review":
+            /* the payday transfer arriving in the paying account, after the tick */
+            var sent = d.reason === "money-in" && S.model.card && d.acct !== S.model.card.acct ? recordedCardMove(d.acct, p, linked) : null;
+            if (sent) {
+              Object.assign(row, { status: "move-ok", ref: sent.id });
+              linked[sent.id] = 1;
+              break;
+            }
+            row.sub = d.sub || "";
             Object.assign(row, { reason: d.reason, number: d.number || "", key: d.key || "", what: d.what || p.merchant || p.biller || "", acct: d.acct || "", currency: d.currency || "", foreign: d.foreign || "" });
             break;
         }
@@ -3879,6 +3908,19 @@
       riyal = numberInput("", { id: "sms-riyal", placeholder: "0.00" });
       box.appendChild(h("p", { class: "note" }, "Charged in " + r.currency + " " + money(r.foreign) + ". The riyal amount is not in the message: take it from your bank app."));
       box.appendChild(field("Amount in riyals", riyal));
+    }
+    /* it looks like a listed subscription, but the price or the card is not the usual one */
+    var sb = r.sub ? (S.data.subs || []).filter(function (u) { return u.id === r.sub; })[0] : null;
+    var sid = sb ? Calc.subId(Calc.monthOf(r.date), sb.id) : "";
+    if (sb && !S.data.sms.some(function (x) { return x.ref === sid; })) {
+      box.appendChild(h("p", { class: "note" }, "Is this " + sb.name + " (" + money(sb.amount) + " on the list)? If it is something else, choose an envelope below."));
+      box.appendChild(h("div", { class: "btn-row" }, h("button", { class: "btn btn-primary sms-is-sub", type: "button", onclick: function () {
+        var was = S.data.payments.filter(function (x) { return x.id === sid; })[0];
+        var row = was ? { id: sid, amount: Calc.num(r.amount), acct: r.acct, vis: "" } : { id: sid, date: r.date, env: sb.env, acct: r.acct, amount: Calc.num(r.amount), label: "", note: sb.name, kind: "spend", source: "sms", sub: sb.id };
+        S.hub.putMany([{ table: "payments", row: row }, { table: "sms", row: { id: r.id, status: was ? "updated" : "posted", ref: sid, env: sb.env, was: was ? Calc.num(was.amount) : "", flag: Calc.r2(Calc.num(sb.amount)) === Calc.r2(Calc.num(r.amount)) ? "" : "price" } }]);
+        Kit.toast("Logged " + money(r.amount) + " as " + sb.name);
+        render();
+      } }, "Yes, it is " + sb.name)));
     }
     var held = activeEnvs().filter(function (e) { return e.home_acct === r.acct && e.kind !== "remaining"; });
     var envSel = select(envOptions(true, "Choose an envelope"), held.length === 1 ? held[0].id : "", { "aria-label": "Envelope", class: "select sms-env" });

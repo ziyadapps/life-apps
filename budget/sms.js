@@ -92,6 +92,9 @@
 
   /** The amount: the first sum of money in the message that is not the balance. */
   function amountOf(t) {
+    /* an international charge: what is due includes the fees, so it beats the converted amount */
+    var due = t.match(new RegExp("(?:ال)?[اأإ]جمالي(?:\\s+(?:ال)?مبلغ(?:\\s+(?:ال)?مستحق)?|\\s+(?:ال)?مستحق)\\s*:?\\s*(?:" + CUR + "\\s*:?\\s*)?" + NUM + "(?![0-9])(?!\\s*(?:" + FOREIGN + "))"));
+    if (due && toNumber(due[1]) > 0) return toNumber(due[1]);
     var found = [];
     var re1 = new RegExp(CUR + "\\s*:?\\s*" + NUM, "g");
     var re2 = new RegExp(NUM + "\\s*" + CUR, "g");
@@ -483,20 +486,33 @@
         var card = src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
         var noGuess = fromCardCycle(ctx, src, month);
 
-        /* a subscription on the list */
+        /* a subscription on the list. It is only taken for it by itself when the price is about
+           the listed one and the card or account is the one that pays it; otherwise it asks */
+        var asks = null;
         if (dir === "spend") {
-          var sub = matchSub(p.merchant, ctx.subs || [], memory);
-          /* on the card it has to be about the listed price too, so another purchase from the same shop is not taken for it */
-          if (sub && noGuess && Math.abs(amount - Number(sub.amount)) > Math.max(1, Number(sub.amount) * 0.05)) sub = null;
+          var sub = matchSub(p.merchant, ctx.subs || [], memory, amount);
           if (sub) {
-            /* the whole envelope was paid in one go this month, before the list existed */
-            var bulk = Calc.billId(month, sub.env);
-            if ((ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
+            var close = Math.abs(amount - Number(sub.amount)) <= Math.max(1, Number(sub.amount) * 0.05);
             var sid = "sub-" + month + "-" + sub.id;
             var sp = (ctx.payments || []).filter(function (x) { return x.id === sid && !x.del; })[0];
-            var flag = same(sub.amount, amount) ? "" : "price";
-            if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag, fix: card ? { acct: src.id, env: sub.env, vis: "" } : paidElsewhere(ctx, sp, src, month) };
-            return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
+            /* already confirmed by a bank message: this one is another charge */
+            var taken = sp && (ctx.linked || {})[sid];
+            var usual = sp ? sp.acct : ctx.subAcct ? ctx.subAcct(sub, month) : sub.acct || (envs.filter(function (x) { return x.id === sub.env; })[0] || {}).home_acct;
+            /* the whole envelope was paid in one go this month, before the list existed */
+            var bulk = Calc.billId(month, sub.env);
+            if (close && (ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
+            /* typed by hand already: the message is that payment (matched below), never a second one */
+            var byHand = (ctx.payments || []).some(function (x) {
+              return !x.del && x.source === "app" && !(ctx.linked || {})[x.id] && x.acct === src.id && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
+            });
+            if (!taken && !byHand) {
+              if (!close || (usual && usual !== src.id)) asks = sub;
+              else {
+                var flag = same(sub.amount, amount) ? "" : "price";
+                if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag };
+                return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
+              }
+            }
           }
         }
 
@@ -504,6 +520,7 @@
         var linked = ctx.linked || {};
         var found = (ctx.payments || []).filter(function (x) {
           if (x.del || linked[x.id] || x.source === "sms") return false;
+          if (asks && x.id === "sub-" + month + "-" + asks.id) return false;
           /* a fill-up or service from Car counts whichever card paid it */
           var inAcct = x.acct === src.id || heldIds.indexOf(x.env) >= 0 || x.source === "car";
           return inAcct && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
@@ -520,6 +537,9 @@
           var tenv = trip.env && (card || heldIds.indexOf(trip.env) >= 0) ? trip.env : heldIds.length === 1 ? heldIds[0] : "";
           if (tenv) return { status: "match", ref: "trip-" + trip.id, postTrip: { trip: trip.id, env: tenv, acct: src.id } };
         }
+
+        /* might be a listed subscription, but not surely: ask. A Visa charge from the first Visa cycle asks in Not sorted */
+        if (asks && !noGuess) return { status: "review", reason: "spend", acct: src.id, sub: asks.id, what: p.merchant || asks.name, key: "" };
 
         /* learned before */
         var mem = noGuess ? null : memory[memoryKey("merchant", src.id, p.merchant)];
@@ -555,7 +575,7 @@
     return (Date.parse(now) - Date.parse(ts)) / 3600000;
   }
 
-  function matchSub(merchant, subs, memory) {
+  function matchSub(merchant, subs, memory, amount) {
     var b = bare(merchant);
     if (!b) return null;
     var viaMemory = memory["sub|" + b];
@@ -564,10 +584,12 @@
       var m = list.filter(function (s) { return s.id === viaMemory; })[0];
       if (m) return m;
     }
+    /* one shop can bill several (Apple): the nearest price is the one meant */
+    function off(s) { return Math.abs(Number(s.amount) - amount); }
     return list.filter(function (s) {
       var words = bare(s.merchant || s.name);
       return words && (b.indexOf(words) >= 0 || words.indexOf(b) >= 0);
-    })[0] || null;
+    }).sort(function (x, y) { return off(x) - off(y); })[0] || null;
   }
 
   function payment(sms, acct, env, amount, date, note, kind) {
