@@ -466,6 +466,10 @@
     });
 
     var byMonth = {};
+    var holds = {}; /* "env|acct" -> what that envelope has in that account so far */
+    function hold(env, acct, amt) {
+      if (env && acct) holds[env + "|" + acct] = r2((holds[env + "|" + acct] || 0) + amt);
+    }
     var visaLeft = {};
     var visaHeld = {};
     var visaKept = {};
@@ -486,6 +490,8 @@
         acctOut[a.id] = { carry: r2(acctCarry[a.id] || 0), funding: 0, moved: 0, spent: 0, received: 0, opening: 0 };
       });
 
+      var heldBefore = Object.assign({}, holds);
+
       /* payday: each envelope's budget lands in its accounts */
       var others = 0;
       if (funded) {
@@ -496,6 +502,7 @@
           envOut[e.id].budget = amt;
           spread(ix, e.id, amt).forEach(function (s) {
             if (s.acct && acctOut[s.acct]) acctOut[s.acct].funding += s.amount;
+            hold(e.id, s.acct, s.amount);
           });
         });
         if (ix.remaining) {
@@ -503,6 +510,7 @@
           envOut[ix.remaining].budget = rem;
           spread(ix, ix.remaining, rem).forEach(function (s) {
             if (s.acct && acctOut[s.acct]) acctOut[s.acct].funding += s.amount;
+            hold(ix.remaining, s.acct, s.amount);
           });
         }
       }
@@ -512,6 +520,7 @@
           return l.month === month;
         })
         .forEach(function (l) {
+          hold(l.env, l.acct, l.amount);
           if (l.env && envOut[l.env]) {
             var eo = envOut[l.env];
             if (l.kind === "opening") eo.opening += l.amount;
@@ -615,6 +624,8 @@
         acct: acctOut,
         totals: { envelopes: r2(totalEnv), accounts: r2(totalAcct), gap: r2(totalAcct - totalEnv) },
       };
+      /* used by the payday plan only, so not part of the month's figures */
+      Object.defineProperty(byMonth[month], "holds", { value: heldBefore });
     });
 
     return {
@@ -1325,27 +1336,242 @@
     return out;
   }
 
-  /* which of the envelope's accounts the share comes from: its home first, then its fixed splits */
+  /*
+   * Share money already sent from an envelope's account to the account the
+   * card is paid from, and not yet paid to the card: env -> { acct, amount }.
+   */
+  function parked(data, cardEnv, month) {
+    var out = {};
+    (data.moves || [])
+      .filter(function (m) { return !m.del && monthOf(dateOf(m)) <= month; })
+      /* month by month, and within a month what arrived before what left */
+      .map(function (m) { return { m: m, at: monthOf(dateOf(m)) + (m.vshare === "park" ? "0" : "1") }; })
+      .sort(function (a, b) { return a.at < b.at ? -1 : a.at > b.at ? 1 : 0; })
+      .forEach(function (x) {
+        var m = x.m;
+        var p = out[m.from_env];
+        if (m.vshare === "park") {
+          p = out[m.from_env] = out[m.from_env] || { acct: m.to_acct, amount: 0 };
+          p.acct = m.to_acct;
+          p.amount = r2(p.amount + num(m.amount));
+        } else if (p && m.to_env === cardEnv && m.from_acct === p.acct) {
+          p.amount = r2(Math.max(0, p.amount - num(m.amount)));
+        }
+      });
+    return out;
+  }
+
+  /* which accounts the share comes from: what is parked first, then its home, then its fixed splits */
   function sourcesOf(data, ix, month, envId, budget, amount) {
+    var card = visaCard(ix);
     var home = homeOf(ix, envId);
     var parts = spread(ix, envId, budget);
     var caps = [parts.pop()].concat(parts);
     var moved = {};
     (data.moves || []).forEach(function (m) {
-      if (!m.del && m.vshare === "yes" && m.from_env === envId && monthOf(dateOf(m)) === month) moved[m.from_acct] = (moved[m.from_acct] || 0) + num(m.amount);
+      if (m.del || m.from_env !== envId || monthOf(dateOf(m)) !== month) return;
+      /* paying parked money on is not a second time out of the account */
+      if (m.vshare === "park" || (m.vshare === "yes" && String(m.id).indexOf("vp2-") !== 0)) moved[m.from_acct] = (moved[m.from_acct] || 0) + num(m.amount);
     });
     var out = [];
     var need = amount;
+    function add(acct, take) {
+      var x = out.filter(function (y) { return y.acct === acct; })[0];
+      if (x) x.amount = r2(x.amount + take);
+      else out.push({ acct: acct, amount: take });
+      need = r2(need - take);
+    }
+    var there = card && parked(data, card.env, month)[envId];
+    if (there && need > 0.004 && there.amount > 0.004) add(there.acct, Math.min(need, there.amount));
     caps.forEach(function (c) {
       var take = r2(Math.min(need, Math.max(0, c.amount - (moved[c.acct] || 0))));
-      if (take > 0) out.push({ acct: c.acct, amount: take });
-      need = r2(need - take);
+      if (take > 0) add(c.acct, take);
     });
-    if (need > 0.004) {
-      var h = out.filter(function (x) { return x.acct === home; })[0];
-      if (h) h.amount = r2(h.amount + need);
-      else out.push({ acct: home, amount: need });
+    if (need > 0.004) add(home, need);
+    return out;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /*  payday with shares: cash to each account, one amount to the card  */
+  /* ---------------------------------------------------------------- */
+
+  /*
+   * opt: { acct: the account the card is paid from, rentEnv, rent: send this
+   * cycle's rent share to the card too }. The books are not touched here.
+   *
+   * Every account gets its budget less what it would have sent to the card.
+   * That money goes from the salary account to opt.acct instead, in one
+   * transfer (send), and from there to the card.
+   */
+  function visaPayday(data, built, month, opt) {
+    var ix = built.index;
+    var card = built.card;
+    var mo = built.byMonth[month];
+    var row = (data.months || []).filter(function (m) { return m.id === month; })[0] || {};
+    var budget = {};
+    (data.budgets || []).forEach(function (b) { if (b.month === month && !b.del) budget[b.env] = num(b.amount); });
+    var sheet = transferSheet(data, month, budget, num(row.salary));
+    var salaryAcct = sheet.salaryAcct;
+    var pay = opt.acct;
+    var per = {};
+    var bankOfAcct = {};
+    sheet.banks.forEach(function (b) {
+      b.rows.forEach(function (r) {
+        per[r.acct] = r.amount;
+        bankOfAcct[r.acct] = b.bank;
+      });
+    });
+    per[salaryAcct] = sheet.keep;
+
+    var wants = [];
+    ix.envs.forEach(function (e) {
+      var o = mo.env[e.id];
+      if (!o || !o.visa) return;
+      var want = r2(o.visa.held + Math.max(0, -o.visa.carry));
+      if (want >= 0.005) wants.push({ env: e.id, kind: e.kind, want: want, unsent: Math.min(o.visa.unsent, o.visa.held) });
+    });
+    wants.sort(function (a, b) { return (b.kind === "bill") - (a.kind === "bill"); });
+
+    var room = {};
+    Object.keys(per).forEach(function (a) { room[a] = per[a]; });
+    var there = parked(data, card.env, month);
+    var items = [];
+    function item(env, kind, from, amount) {
+      var left = amount;
+      var was = there[env];
+      if (was && was.acct === from && from === pay && was.amount > 0.004) {
+        var p = r2(Math.min(left, was.amount));
+        items.push({ env: env, kind: kind, from: from, amount: p, source: "there" });
+        left = r2(left - p);
+      }
+      var cover = r2(Math.min(left, Math.max(0, room[from] || 0)));
+      if (cover > 0) {
+        room[from] = r2(room[from] - cover);
+        items.push({ env: env, kind: kind, from: from, amount: cover, source: "salary" });
+        left = r2(left - cover);
+      }
+      /* more than this account gets this month: it sends the rest itself */
+      if (left > 0.004) items.push({ env: env, kind: kind, from: from, amount: left, source: from === pay ? "there" : "own" });
     }
+
+    var done = String(row.transfers_done || "").split(",");
+    /* the card's own line of the budget, unless it was already sent the long way */
+    if (per[card.acct] > 0 && done.indexOf(card.acct) < 0) item(card.env, "visa", card.acct, r2(per[card.acct]));
+    wants.forEach(function (w) {
+      sourcesOf(data, ix, month, w.env, budget[w.env] || 0, w.want).forEach(function (f) { item(w.env, "share", f.acct, f.amount); });
+    });
+    var rent = null;
+    if (opt.rentEnv && ix.env[opt.rentEnv]) {
+      var sent = (data.moves || []).reduce(function (s, m) {
+        return !m.del && m.from_env === opt.rentEnv && m.to_env === card.env && String(m.id).indexOf("vp") !== 0 && monthOf(dateOf(m)) === month ? r2(s + num(m.amount)) : s;
+      }, 0);
+      rent = { env: opt.rentEnv, amount: Math.max(0, r2((budget[opt.rentEnv] || 0) - sent)) };
+      if (opt.rent && rent.amount > 0) item(opt.rentEnv, "rent", homeOf(ix, opt.rentEnv), rent.amount);
+    }
+
+    function total(test) {
+      return items.reduce(function (s, x) { return test(x) ? r2(s + x.amount) : s; }, 0);
+    }
+    var netted = {};
+    items.forEach(function (x) { if (x.source === "salary") netted[x.from] = r2((netted[x.from] || 0) + x.amount); });
+    var accounts = [];
+    sheet.banks.forEach(function (b) {
+      b.rows.forEach(function (r) {
+        var amount = r2(r.amount - (netted[r.acct] || 0));
+        if (r.acct !== card.acct && Math.abs(amount) >= 0.005) accounts.push({ acct: r.acct, name: r.name, bank: b.bank, amount: amount });
+      });
+    });
+    var own = [];
+    items.forEach(function (x) {
+      if (x.source !== "own") return;
+      var o = own.filter(function (y) { return y.acct === x.from; })[0];
+      if (!o) own.push((o = { acct: x.from, amount: 0 }));
+      o.amount = r2(o.amount + x.amount);
+    });
+
+    /* what the paying account held before this payday, other than money waiting for the card */
+    function waiting(env) { return shareable(ix.env[env]) && there[env] && there[env].acct === pay ? there[env].amount : 0; }
+    var parkedHere = Object.keys(there).reduce(function (s, env) { return r2(s + waiting(env)); }, 0);
+    var before = mo.acct[pay] ? Math.max(0, r2(mo.acct[pay].carry + mo.acct[pay].opening - parkedHere)) : 0;
+    var beforeEnvs = ix.envs.filter(function (e) {
+      return mo.env[e.id] && mo.env[e.id].carry > 0.005 && (mo.holds[e.id + "|" + pay] || 0) > 0.005 && waiting(e.id) <= 0.004;
+    }).map(function (e) { return e.id; });
+
+    return {
+      month: month,
+      salaryAcct: salaryAcct,
+      payAcct: pay,
+      cardAcct: card.acct,
+      cardEnv: card.env,
+      keep: r2(sheet.keep - (netted[salaryAcct] || 0)),
+      accounts: accounts,
+      own: own,
+      items: items,
+      rent: rent,
+      send: pay === salaryAcct ? 0 : total(function (x) { return x.source === "salary"; }),
+      total: total(function () { return true; }),
+      unsent: wants.reduce(function (s, w) { return r2(s + w.unsent); }, 0),
+      before: before,
+      beforeEnvs: beforeEnvs,
+    };
+  }
+
+  function moveId(step, month, parts) {
+    return (step + "-" + month + "-" + parts.join("-")).slice(0, 64);
+  }
+
+  /*
+   * The moves a transfer to the paying account records: the envelopes keep
+   * their money, now in that account. part: "salary", or the account that
+   * sends its own. The same plan always gives the same rows, so two phones
+   * cannot record it twice.
+   */
+  function visaSendMoves(plan, month, part) {
+    return plan.items
+      .filter(function (x) { return part === "salary" ? x.source === "salary" : x.source === "own" && x.from === part; })
+      .map(function (x) {
+        return { id: moveId("vp1", month, [x.env, x.from, x.source]), from_env: x.env, from_acct: x.from, to_env: x.env, to_acct: plan.payAcct, amount: x.amount, note: "Visa payday", vshare: "park", del: "" };
+      });
+  }
+
+  /*
+   * The moves paying the card records, never more than the card owes: the
+   * card's own line first, then the shares, the rent last. Nothing once paid.
+   */
+  function visaPayMoves(data, built, month, plan) {
+    var live = {};
+    (data.moves || []).forEach(function (m) { if (!m.del) live[m.id] = m; });
+    if (Object.keys(live).some(function (id) { return id.indexOf("vp2-" + month + "-") === 0; })) return [];
+    var direct = plan.payAcct === plan.salaryAcct;
+    var ready = {};
+    var order = [];
+    var lineWaiting = 0;
+    plan.items.forEach(function (x) {
+      var sent = direct || x.source === "there" || live[moveId("vp1", month, [x.env, x.from, x.source])];
+      if (!sent) return;
+      var k = x.env + "|" + x.from;
+      if (!ready[k]) {
+        ready[k] = { env: x.env, from: x.from, kind: x.kind, amount: 0 };
+        order.push(k);
+      }
+      ready[k].amount = r2(ready[k].amount + x.amount);
+      /* not sent on yet, the books still count the card's line as paid */
+      if (direct && x.kind === "visa") lineWaiting = r2(lineWaiting + x.amount);
+    });
+    var rank = { visa: 0, share: 1, rent: 2 };
+    var room = r2(visaOwed(built, month) + lineWaiting);
+    var out = [];
+    order
+      .map(function (k) { return ready[k]; })
+      .sort(function (a, b) { return rank[a.kind] - rank[b.kind]; })
+      .forEach(function (x) {
+        var amount = r2(Math.min(x.amount, room));
+        if (amount < 0.005) return;
+        room = r2(room - amount);
+        var from = direct ? x.from : plan.payAcct;
+        if (x.kind === "visa" && from === plan.cardAcct) return;
+        out.push({ id: moveId("vp2", month, [x.env, x.from]), from_env: x.env, from_acct: from, to_env: plan.cardEnv, to_acct: plan.cardAcct, amount: amount, note: "Visa payday", vshare: x.kind === "share" ? "yes" : "", del: "" });
+      });
     return out;
   }
 
@@ -1425,6 +1651,10 @@
     visaList: visaList,
     visaClosing: visaClosing,
     visaAhead: visaAhead,
+    visaPayday: visaPayday,
+    visaSendMoves: visaSendMoves,
+    visaPayMoves: visaPayMoves,
+    parked: parked,
     leftOf: leftOf,
     spentOf: spentOf,
     KINDS: KINDS,

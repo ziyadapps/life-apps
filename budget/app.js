@@ -217,6 +217,7 @@
     var mo = S.model.byMonth[S.model.current];
     var v = mo && mo.env[envId] && mo.env[envId].visa;
     if (!v) return "";
+    if (v.held > 0.005 && shortPayday(S.model.current) && !paidShort(S.model.current)) return "Its share goes to the card on the payday screen.";
     if (v.early > 0.005) return money(v.early) + " is already on the card, so it is not in the account. For cash now, add real money; otherwise keep it back next payday.";
     if (v.held > 0.005) {
       return Calc.visaOwed(S.model, S.model.current) > 0.005
@@ -430,11 +431,222 @@
     S.hub.putMany(writes);
   }
 
+  /* ---------------------------------------------------------------- */
+  /*  payday with shares: cash to each account, one amount to the card  */
+  /* ---------------------------------------------------------------- */
+
+  function movesOf(prefix) {
+    return S.data.moves.filter(function (x) { return String(x.id).indexOf(prefix) === 0; });
+  }
+
+  function doneList(m) {
+    return String((monthRow(m) || {}).transfers_done || "").split(",").filter(String);
+  }
+
+  /* the plan is fixed by the first tick, so what was already sent stays right */
+  function frozenPlan(m) {
+    if (!doneList(m).length && !movesOf("vp1-" + m + "-").length && !movesOf("vp2-" + m + "-").length) return null;
+    try {
+      return JSON.parse(setting("visa_plan_" + m) || "null");
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* not for a payday already started the longer way */
+  function shortPayday(m) {
+    if (m !== S.model.current || statusOf(m) !== "open" || !visaLive()) return false;
+    if (frozenPlan(m)) return true;
+    return !doneList(m).length && !shareMoves(m).some(function (x) { return String(x.id).indexOf("vp") !== 0; });
+  }
+
+  function paidShort(m) {
+    return movesOf("vp2-" + m + "-").length > 0;
+  }
+
+  /* the account the card is paid from: chosen, else the first everyday account at the card's bank */
+  function payAccount() {
+    var accts = S.model.index.accts.filter(function (a) { return a.active !== "no" && a.id !== S.model.card.acct; });
+    var chosen = setting("visa_pay_acct");
+    if (accts.some(function (a) { return a.id === chosen; })) return chosen;
+    var bank = (S.model.index.acct[S.model.card.acct] || {}).bank;
+    var same = accts.filter(function (a) { return bank && a.bank === bank && (!a.type || a.type === "bank"); })[0];
+    return same ? same.id : setting("salary_acct") || (accts[0] || {}).id;
+  }
+
+  function paydayPlan(m) {
+    return frozenPlan(m) || Calc.visaPayday(S.data, S.model, m, { acct: payAccount(), rentEnv: setting("visa_extra_env") || "rent", rent: setting("visa_rent_" + m) === "yes" });
+  }
+
+  function freeze(plan) {
+    if (!frozenPlan(plan.month)) S.hub.put("settings", { id: "visa_plan_" + plan.month, value: JSON.stringify(plan) });
+  }
+
+  /* a bank message about this transfer that is already waiting is this one */
+  function closeMessage(acct, amount, ref) {
+    var r = S.data.sms.filter(function (x) {
+      var here = (x.status === "move" && x.to_acct === acct) || (x.status === "review" && x.reason === "money-in" && x.acct === acct);
+      return here && Math.abs(Calc.num(x.amount) - amount) < 0.01;
+    })[0];
+    if (r) S.hub.put("sms", { id: r.id, status: "move-ok", ref: ref });
+  }
+
+  function sumOf(list) {
+    return list.reduce(function (s, x) { return Calc.r2(s + Calc.num(x.amount)); }, 0);
+  }
+
+  function shortAccounts(main, m, plan) {
+    var done = doneList(m);
+    var banks = {};
+    plan.accounts.forEach(function (a) { (banks[a.bank] = banks[a.bank] || []).push(a); });
+    Object.keys(banks).forEach(function (bank) {
+      var list = h("div", { class: "list" });
+      banks[bank].forEach(function (r) {
+        var box = h("input", { type: "checkbox", class: "tick", "aria-label": "Sent to " + r.name, "data-acct": r.acct, checked: done.indexOf(r.acct) >= 0 });
+        box.addEventListener("change", function () {
+          freeze(plan);
+          var now = doneList(m).filter(function (x) { return x !== r.acct; });
+          if (box.checked) now.push(r.acct);
+          S.hub.put("months", { id: m, transfers_done: now.join(",") });
+          redraw();
+        });
+        list.appendChild(h("label", { class: "row" }, box, h("div", { class: "row-main" }, h("span", { class: "row-title" }, r.name)), amountText(r.amount)));
+      });
+      main.appendChild(section(bank + ", " + money(sumOf(banks[bank])), list));
+    });
+  }
+
+  function rentChoice(main, m, plan) {
+    if (!plan.rent || !(plan.rent.amount > 0.005)) return;
+    var started = !!frozenPlan(m);
+    var rent = h("input", { type: "checkbox", id: "visa-rent", checked: setting("visa_rent_" + m) === "yes", disabled: started });
+    rent.addEventListener("change", function () {
+      S.hub.put("settings", { id: "visa_rent_" + m, value: rent.checked ? "yes" : "" });
+      redraw();
+    });
+    main.appendChild(h("label", { class: "check-line" }, rent, h("span", null, "Also send this cycle's " + envName(plan.rent.env) + " to the card (" + money(plan.rent.amount) + ")")));
+    if (started && !paidShort(m)) main.appendChild(h("p", { class: "note" }, "Untick everything to change this."));
+  }
+
+  function shortCard(main, m) {
+    var plan = paydayPlan(m);
+    var started = !!frozenPlan(m);
+    var paid = movesOf("vp2-" + m + "-");
+    var pay = plan.payAcct;
+    var direct = pay === plan.salaryAcct;
+    var box = h("div", { id: "visa-card" });
+    /* paid straight from the salary account, the card's own line has no move but is part of the payment */
+    var line = direct ? sumOf(plan.items.filter(function (x) { return x.kind === "visa"; })) : 0;
+    var list = h("div", { class: "list" });
+
+    /* what paying would record once everything has arrived: the same call that records it */
+    var arrivals = (direct ? [] : Calc.visaSendMoves(plan, m, "salary")).concat(plan.own.reduce(function (all, o) { return all.concat(Calc.visaSendMoves(plan, m, o.acct)); }, []));
+    var after = Object.assign({}, S.data, { moves: S.data.moves.filter(function (x) { return !arrivals.some(function (y) { return y.id === x.id; }); }).concat(arrivals.map(function (x) { return Object.assign({ date: today() }, x); })) });
+    var preview = paid.length ? paid : Calc.visaPayMoves(after, Calc.build(after, today()), m, plan);
+    var paying = preview.length ? Calc.r2(sumOf(preview) + line) : 0;
+
+    function has(rows) {
+      return rows.length > 0 && rows.every(function (r) { return S.data.moves.some(function (x) { return x.id === r.id; }); });
+    }
+
+    function row(label, sub, amount, checked, off, attrs, change) {
+      var a = { type: "checkbox", class: "tick", "aria-label": label, checked: checked, disabled: off };
+      Object.keys(attrs).forEach(function (k) { a[k] = attrs[k]; });
+      var tick = h("input", a);
+      tick.addEventListener("change", function () { change(tick.checked); redraw(); });
+      list.appendChild(h("label", { class: "row" }, tick, h("div", { class: "row-main" }, h("span", { class: "row-title" }, label), sub ? h("span", { class: "row-sub" }, sub) : null), amountText(amount, checked ? "muted" : "")));
+    }
+
+    function sendRow(part, label, sub, amount, attrs) {
+      var rows = Calc.visaSendMoves(plan, m, part);
+      var checked = has(rows);
+      row(label, sub, amount, checked, paid.length > 0, attrs, function (on) {
+        if (!on) return rows.forEach(function (r) { S.hub.remove("moves", r.id); });
+        freeze(plan);
+        S.hub.putMany(rows.map(function (r) { return { table: "moves", row: Object.assign({ date: today() }, r) }; }));
+        closeMessage(pay, amount, rows[0].id);
+      });
+      return checked;
+    }
+
+    var arrived = true;
+    if (!direct && plan.send > 0) arrived = sendRow("salary", "Send to " + acctName(pay), "From " + acctName(plan.salaryAcct), plan.send, { "data-step": "send" });
+    plan.own.forEach(function (o) {
+      if (!sendRow(o.acct, "From " + acctName(o.acct) + " to " + acctName(pay), "Money already in that account", o.amount, { "data-step": "own" })) arrived = false;
+    });
+    if (plan.total > 0.005) {
+      row("Pay the Visa from " + acctName(pay), !arrived && !paid.length ? "After the money has arrived" : null, paying, paid.length > 0, !arrived || (!paid.length && paying < 0.005), { "data-step": "pay" }, function (on) {
+        if (!on) return paid.forEach(function (r) { S.hub.remove("moves", r.id); });
+        freeze(plan);
+        var rows = Calc.visaPayMoves(S.data, S.model, m, plan);
+        if (!rows.length) return;
+        S.hub.putMany(rows.map(function (r) { return { table: "moves", row: Object.assign({ date: today() }, r) }; }));
+        closeMessage(plan.cardAcct, Calc.r2(sumOf(rows) + line), rows[0].id);
+      });
+    }
+    box.appendChild(list);
+
+    /* by envelope, folded */
+    if (plan.unsent > 0.005) box.appendChild(h("p", { class: "note" }, "Includes " + money(plan.unsent) + " not sent last month."));
+    var names = {};
+    var order = [];
+    var stays = {};
+    plan.items.forEach(function (x) {
+      var label = x.kind === "visa" ? "Visa budget line" : envName(x.env);
+      if (!names[x.env]) { names[x.env] = { label: label, amount: 0 }; order.push(x.env); }
+      names[x.env].amount = Calc.r2(names[x.env].amount + x.amount);
+    });
+    order.forEach(function (id) {
+      if (direct && id === plan.cardEnv) return;
+      var left = Calc.r2(names[id].amount - sumOf(preview.filter(function (p) { return p.from_env === id; })));
+      if (left > 0.004) stays[id] = left;
+    });
+    var inside = h("div", { class: "list" });
+    order.forEach(function (id) { inside.appendChild(kv(names[id].label, money(names[id].amount))); });
+    if (order.length) box.appendChild(h("details", { class: "folded", id: "visa-breakdown" }, h("summary", null, "What is in it"), inside));
+
+    var closing = paid.length ? Calc.visaClosing(S.data, S.model, m) : null;
+    var lineWaiting = movesOf("vp1-" + m + "-" + plan.cardEnv + "-").length ? 0 : sumOf(plan.items.filter(function (x) { return x.kind === "visa"; }));
+    var cover = paid.length ? (closing && !closing.after ? closing.amount : 0) : Math.max(0, Calc.r2(Calc.visaOwed(S.model, m) + lineWaiting - plan.total));
+    if (cover > 0.005) {
+      box.appendChild(h("p", { class: "note", id: "still-cover" }, "Still to cover " + money(cover) + ". Add it as extra money."));
+      box.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, h("a", { class: "btn btn-wide", id: "visa-extra", href: "#/move?to_acct=" + plan.cardAcct, style: "text-decoration:none" }, "Add extra money to the card")));
+    }
+    var kept = Object.keys(stays);
+    if (kept.length) {
+      box.appendChild(h("p", { class: "note", id: "visa-stays" }, money(kept.reduce(function (n, id) { return Calc.r2(n + stays[id]); }, 0)) + " stays in " + acctName(pay) + ", the card does not owe it: " + kept.map(function (id) { return names[id].label + " " + money(stays[id]); }).join(", ") + "."));
+    }
+    if (plan.before > 0.005) {
+      box.appendChild(h("p", { class: "note", id: "visa-before" }, acctName(pay) + " already holds " + money(plan.before) + " from before" + (plan.beforeEnvs.length ? " (" + plan.beforeEnvs.map(envName).join(", ") + ")" : "") + ". It is not part of this: leave it there."));
+    }
+    var note = closingNote(m);
+    if (note) box.appendChild(note);
+
+    var sel = select(acctOptions(false).filter(function (o) { return o.value !== plan.cardAcct; }), pay, { id: "visa-pay-acct" });
+    sel.disabled = started;
+    sel.addEventListener("change", function () {
+      S.hub.put("settings", { id: "visa_pay_acct", value: sel.value });
+      redraw();
+    });
+    box.appendChild(field("Card paid from", sel));
+    if (!paid.length) {
+      var now = Calc.visaPayday(S.data, S.model, m, { acct: pay, rentEnv: setting("visa_extra_env") || "rent", rent: setting("visa_rent_" + m) === "yes" });
+      if (started && Math.abs(now.total - plan.total) > 0.005) box.appendChild(h("p", { class: "note", id: "visa-changed" }, "Shares changed after your first tick. This keeps the first amounts: the difference shows on the Visa screen once paid."));
+    }
+    main.appendChild(section("The card", box));
+  }
+
   function visaMoveSection(M) {
     var v = Calc.visaList(S.data, S.model, M);
     var box = h("div", { id: "visa-move" });
     if (statusOf(M) !== "open") {
       box.appendChild(h("p", { class: "note" }, "Open " + Calc.monthLabel(M) + " first."));
+      return section("Move to the Visa", box);
+    }
+    /* until the payday transfer is paid there is one way to pay: the payday screen */
+    if (shortPayday(M) && !paidShort(M)) {
+      box.appendChild(h("div", { class: "list" }, kv("The card owes", money(v.owed))));
+      box.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, h("a", { class: "btn btn-wide btn-primary", id: "to-payday", href: "#/payday/transfers", style: "text-decoration:none" }, "Pay it on the payday screen")));
       return section("Move to the Visa", box);
     }
     var ahead = Calc.visaAhead(S.data, S.model, M);
@@ -608,8 +820,8 @@
     if (!visaLive()) return;
     var M = S.model.current;
     var n = S.model.unsorted.length;
-    function banner(id, head, text) {
-      main.appendChild(h("a", { class: "banner", "data-tone": "warn", href: "#/visa", id: id },
+    function banner(id, head, text, href) {
+      main.appendChild(h("a", { class: "banner", "data-tone": "warn", href: href || "#/visa", id: id },
         h("span", { class: "banner-title" }, head), h("span", { class: "banner-text" }, text)));
     }
     if (n) banner("unsorted-banner", n === 1 ? "1 Visa charge not sorted" : n + " Visa charges not sorted", "One tap picks the envelope.");
@@ -617,7 +829,7 @@
     var c = Calc.visaClosing(S.data, S.model, M);
     if (!c) return;
     if (c.after) banner("closing-banner", "Pay " + money(c.amount) + " to the card by " + Calc.dayLabel(c.due), "Charged after your Visa payment");
-    else if (statusOf(M) === "open") banner("move-banner", "Move " + money(c.amount) + " to the Visa", "Left on the last bill, due " + Calc.dayLabel(c.due) + ".");
+    else if (statusOf(M) === "open") banner("move-banner", "Move " + money(c.amount) + " to the Visa", "Left on the last bill, due " + Calc.dayLabel(c.due) + ".", shortPayday(M) && !paidShort(M) ? "#/payday/transfers" : null);
   }
 
   /* two figures for an envelope with a Visa share: card budget and cash */
@@ -1860,8 +2072,15 @@
     }
     var sheet = Calc.transferSheet(S.data, m, budgetsOf(m), row.salary);
     var done = String(row.transfers_done || "").split(",").filter(String);
-    main.appendChild(h("p", { class: "page-lead" }, "Step 4 of 4: send each account its share. Your salary lands in " + acctName(sheet.salaryAcct) + ", which keeps " + money(sheet.keep) + "."));
-    sheet.banks.forEach(function (b) {
+    var short = shortPayday(m);
+    var plan = short ? paydayPlan(m) : null;
+    main.appendChild(h("p", { class: "page-lead" }, "Step 4 of 4: " + (short ? "each account gets its cash part, and the card money goes in one transfer." : "send each account its share.") + " Your salary lands in " + acctName(sheet.salaryAcct) + ", which keeps " + money(short ? plan.keep : sheet.keep) + "."));
+    if (short) {
+      rentChoice(main, m, plan);
+      shortAccounts(main, m, plan);
+      shortCard(main, m);
+    }
+    (short ? [] : sheet.banks).forEach(function (b) {
       var list = h("div", { class: "list" });
       b.rows.forEach(function (r) {
         var box = h("input", { type: "checkbox", class: "tick", "aria-label": "Sent to " + r.name });
@@ -1875,7 +2094,7 @@
       });
       main.appendChild(section(b.bank + ", " + money(b.total), list));
     });
-    if (m === S.model.current && visaLive()) {
+    if (m === S.model.current && visaLive() && !short) {
       main.appendChild(h("p", { class: "note" }, "After the transfers above:"));
       main.appendChild(visaMoveSection(m));
     }
@@ -3553,7 +3772,12 @@
   /* a payment to the card that is already a move (ticked on the Visa list, or logged) */
   function recordedCardMove(to, p, linked) {
     var c = S.model.card;
-    if (!c || to !== c.acct || !p.date || !Calc.visaOn(S.data, Calc.monthOf(p.date))) return null;
+    if (!c || !p.date || !Calc.visaOn(S.data, Calc.monthOf(p.date))) return null;
+    if (to !== c.acct) {
+      /* the payday transfer to the account the card is paid from */
+      var sent = S.data.moves.filter(function (m) { return m.vshare === "park" && m.to_acct === to && !linked[m.id] && String(m.id).slice(-7) === "-salary" && Math.abs(Calc.daysBetween(Calc.dateOf(m), p.date)) <= 3; });
+      return sent.length && Math.abs(sumOf(sent) - p.amount) < 0.01 ? sent[0] : null;
+    }
     var near = S.data.moves.filter(function (m) { return m.to_acct === c.acct && !linked[m.id] && Math.abs(Calc.daysBetween(Calc.dateOf(m), p.date)) <= 3; });
     function sum(list) { return list.reduce(function (s, m) { return s + Calc.num(m.amount); }, 0); }
     function same(n) { return Math.abs(n - p.amount) < 0.01; }

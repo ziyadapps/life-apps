@@ -475,4 +475,159 @@ test("fix 16: what was not sent last month is sent first and named", function ()
   near(v.rows.reduce(function (s, r) { return s + r.unsent; }, 0), 180);
 });
 
+/* item 22: the shorter payday */
+function shortBooks(extraBudget) {
+  var d = books();
+  d.settings.push({ id: "salary_acct", value: "main" });
+  if (extraBudget) d.budgets.filter(function (b) { return b.env === "visa" && b.month === "2027-01"; })[0].amount = extraBudget;
+  share(d, "mine", 780, "2027-01");
+  share(d, "dining", 300, "2027-01");
+  share(d, "subs", 45, "2027-01");
+  return d;
+}
+var PAY = { acct: "second", rentEnv: "rent", rent: true };
+function plan(d, opt, date, month) {
+  date = date || "2026-12-24";
+  return C.visaPayday(d, C.build(d, date), month || "2027-01", opt || PAY);
+}
+function record(d, rows, date) {
+  rows.forEach(function (r) {
+    var row = Object.assign({ date: date || "2026-12-24" }, r);
+    d.moves = d.moves.filter(function (m) { return m.id !== row.id; });
+    d.moves.push(row);
+  });
+}
+function snapshot(d, date) {
+  var b = C.build(d, date || "2026-12-24");
+  var m = b.byMonth[C.monthOf(date || "2026-12-24")];
+  var out = { env: {}, acct: {}, owed: C.visaOwed(b, m.month), gap: m.totals.gap };
+  Object.keys(m.env).forEach(function (id) { var o = m.env[id]; out.env[id] = [o.left, C.leftOf(o), o.visa ? o.visa.left : null, o.visa ? o.visa.cash : null]; });
+  Object.keys(m.acct).forEach(function (id) { out.acct[id] = m.acct[id].left; });
+  return out;
+}
+function noNegative(s, msg) {
+  Object.keys(s.acct).forEach(function (id) { assert.ok(s.acct[id] > -0.005, msg + ": " + id + " is " + s.acct[id]); });
+  near(s.gap, 0, msg + " gap");
+}
+function received(p, acct) {
+  return p.accounts.filter(function (a) { return a.acct === acct; }).reduce(function (s, a) { return s + a.amount; }, 0);
+}
+
+test("22: each account gets its cash part only, and one amount goes to the card", function () {
+  var d = shortBooks(30);
+  var p = plan(d);
+  near(received(p, "wallet"), 0, "780 of the wallet's 780 is Visa: no row");
+  assert.ok(!p.accounts.some(function (a) { return a.acct === "wallet" || a.acct === "visa"; }));
+  near(received(p, "digital"), 15);
+  near(received(p, "save"), 0, "all rent goes to the card");
+  near(p.total, 780 + 300 + 45 + 2400 + 30, "shares, rent and the Visa line");
+  near(p.send, p.total);
+  near(p.due, 1200 + 30);
+  near(p.pay, 1230, "never more than the card owes");
+  near(p.stays, p.total - 1230);
+  near(p.cover, 0);
+  p = plan(d, { acct: "second", rentEnv: "rent", rent: false });
+  near(received(p, "save"), 2400);
+  near(p.cover, 1230 - 1155, "still to cover");
+  near(p.stays, 0);
+});
+
+test("22: the books end as in the longer route, and stopping after any step is safe", function () {
+  var long = shortBooks(30);
+  payday(long, "2027-01", "2026-12-24");
+  var d = shortBooks(30);
+  d.accounts.forEach(function (a) { if (a.id === "visa") a.limit = 6600; });
+  d.payments.push({ id: "big", date: "2026-12-12", env: "visa", acct: "visa", amount: 3000, kind: "spend" });
+  long.payments.push({ id: "big", date: "2026-12-12", env: "visa", acct: "visa", amount: 3000, kind: "spend" });
+  long.moves = [];
+  payday(long, "2027-01", "2026-12-24");
+  long.moves.push({ id: "r", date: "2026-12-24", from_env: "rent", from_acct: "save", to_env: "visa", to_acct: "visa", amount: 2400 });
+  var p = plan(d);
+  var before = snapshot(d);
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  var mid = snapshot(d);
+  noNegative(mid, "after sending");
+  near(mid.acct.second - before.acct.second, p.send, "the money is in the paying account");
+  near(mid.owed, p.due, "nothing paid yet");
+  /* twice, as from two phones */
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  assert.deepStrictEqual(snapshot(d), mid);
+  var pay = C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p);
+  record(d, pay);
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  var end = snapshot(d);
+  noNegative(end, "after paying");
+  near(pay.reduce(function (s, m) { return s + m.amount; }, 0), p.pay);
+  var want = snapshot(long);
+  assert.deepStrictEqual(end, want, "every envelope and account as the longer route leaves them");
+});
+
+test("22: more than the card owes stays in the paying account, and is taken from there later", function () {
+  var d = shortBooks();
+  var opt = { acct: "second", rentEnv: "rent", rent: false };
+  d.payments[1].amount = 500; /* December's bill */
+  var p = plan(d, opt);
+  near(p.pay, 500);
+  near(p.stays, 1125 - 500);
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  var s = snapshot(d);
+  noNegative(s, "stays");
+  near(s.owed, 0);
+  charge(d, "2026-12-28", 100, "mine");
+  var v = C.visaList(d, C.build(d, "2026-12-28"), "2027-01");
+  assert.ok(v.rows.every(function (r) { return r.from.every(function (f) { return f.acct === "second"; }); }), JSON.stringify(v.rows));
+});
+
+test("22: money already in the paying account is named, not mixed in", function () {
+  var d = shortBooks();
+  open(d, "2026-12");
+  d.budgets = d.budgets.filter(function (b) { return b.month !== "2026-12" || b.env === "dining"; });
+  d.moves.push({ id: "park", date: "2026-12-10", from_env: "dining", from_acct: "main", to_env: "dining", to_acct: "second", amount: 90 });
+  d.months[0].status = "open";
+  var p = plan(d);
+  assert.ok(p.before >= 90, "what is there from before: " + p.before);
+  assert.ok(p.beforeEnvs.indexOf("dining") >= 0, JSON.stringify(p.beforeEnvs));
+  near(p.send, p.total, "and it is not part of what is sent");
+});
+
+test("22: unsent or overspent money comes off that account's salary transfer", function () {
+  var d = shortBooks();
+  var p = plan(d);
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  charge(d, "2027-01-05", 828, "mine"); /* 48 over: comes from the split account, which has cash part to spare */
+  charge(d, "2027-01-06", 70, "subs"); /* 25 over: more than the digital card gets in a month */
+  open(d, "2027-02");
+  var q = plan(d, PAY, "2027-01-25", "2027-02");
+  function of(env) { return q.items.filter(function (i) { return i.env === env; }).reduce(function (s, i) { return C.r2(s + i.amount); }, 0); }
+  near(of("mine"), 828);
+  near(of("subs"), 70);
+  near(received(q, "wallet"), 0);
+  near(received(q, "second"), 120 - 48);
+  near(received(q, "digital"), 0);
+  assert.deepStrictEqual(q.own, [{ acct: "digital", amount: 10 }], "nothing left of its transfer, so it sends the rest itself");
+  record(d, C.visaSendMoves(q, "2027-02", "salary"), "2027-01-25");
+  record(d, C.visaSendMoves(q, "2027-02", "digital"), "2027-01-25");
+  record(d, C.visaPayMoves(d, C.build(d, "2027-01-25"), "2027-02", q), "2027-01-25");
+  noNegative(snapshot(d, "2027-01-25"), "February");
+});
+
+test("22: the month after, money left in the paying account is not sent again", function () {
+  var d = shortBooks();
+  d.payments[1].amount = 500;
+  var p = plan(d);
+  record(d, C.visaSendMoves(p, "2027-01", "salary"));
+  record(d, C.visaPayMoves(d, C.build(d, "2026-12-24"), "2027-01", p));
+  open(d, "2027-02");
+  var q = plan(d, { acct: "second", rentEnv: "rent", rent: false }, "2027-01-25", "2027-02");
+  var there = q.items.filter(function (i) { return i.source === "there"; });
+  near(q.total - q.send, there.reduce(function (s, i) { return s + i.amount; }, 0), "only what has to move is sent");
+  assert.ok(q.send < q.total, "some was waiting there");
+  assert.ok(q.beforeEnvs.indexOf("rent") >= 0, "rent left behind is still named: " + q.before + " " + JSON.stringify(q.beforeEnvs));
+  record(d, C.visaSendMoves(q, "2027-02", "salary"), "2027-01-25");
+  record(d, C.visaPayMoves(d, C.build(d, "2027-01-25"), "2027-02", q), "2027-01-25");
+  noNegative(snapshot(d, "2027-01-25"), "February");
+});
+
 T.run("visa.test.js");
