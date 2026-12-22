@@ -92,6 +92,9 @@
 
   /** The amount: the first sum of money in the message that is not the balance. */
   function amountOf(t) {
+    /* an international charge: what is due includes the fees, so it beats the converted amount */
+    var due = t.match(new RegExp("(?:ال)?[اأإ]جمالي(?:\\s+(?:ال)?مبلغ(?:\\s+(?:ال)?مستحق)?|\\s+(?:ال)?مستحق)\\s*:?\\s*(?:" + CUR + "\\s*:?\\s*)?" + NUM + "(?![0-9])(?!\\s*(?:" + FOREIGN + "))"));
+    if (due && toNumber(due[1]) > 0) return toNumber(due[1]);
     var found = [];
     var re1 = new RegExp(CUR + "\\s*:?\\s*" + NUM, "g");
     var re2 = new RegExp(NUM + "\\s*" + CUR, "g");
@@ -441,13 +444,24 @@
 
       case "bill": {
         if (fromNum && !src && !srcIgnored) return link(fromNum);
+        var onCard = src && src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+        var noGuess = fromCardCycle(ctx, src, month);
         var be = memory[memoryKey("biller", "", p.biller)];
         var e = be ? envs.filter(function (x) { return x.id === be; })[0] : billerEnv(p.biller, envs);
+        if (onCard) {
+          var posted = e && (ctx.payments || []).filter(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; })[0];
+          if (posted) return { status: "update", ref: posted.id, amount: amount, was: Number(posted.amount), env: e.id, fix: { acct: src.id } };
+          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        }
+        /* from the first Visa cycle no card charge is placed by who billed it; a bill already posted is still matched */
+        if (noGuess && !(e && (ctx.payments || []).some(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; }))) {
+          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        }
         if (!e) return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("biller", "", p.biller), what: p.biller };
         if (e.kind === "bill") {
           var bid = Calc.billId(month, e.id);
           var existing = (ctx.payments || []).filter(function (x) { return x.id === bid && !x.del; })[0];
-          if (existing) return { status: "update", ref: bid, amount: amount, was: Number(existing.amount), env: e.id };
+          if (existing) return { status: "update", ref: bid, amount: amount, was: Number(existing.amount), env: e.id, fix: paidElsewhere(ctx, existing, src, month) };
           return { status: "post", payment: Object.assign(payment(sms, src, e.id, amount, date, p.biller, "bill"), { id: bid }) };
         }
         return { status: "post", payment: payment(sms, src, e.id, amount, date, p.biller, "spend") };
@@ -468,18 +482,37 @@
         var held = envs.filter(function (x) { return x.home_acct === src.id && x.kind !== "remaining" && x.active !== "no"; });
         var heldIds = held.map(function (x) { return x.id; });
 
-        /* a subscription on the list */
+        /* card: a charge once shares run. noGuess: from the first Visa cycle on, shares or not, its shop never places it */
+        var card = src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+        var noGuess = fromCardCycle(ctx, src, month);
+
+        /* a subscription on the list. It is only taken for it by itself when the price is about
+           the listed one and the card or account is the one that pays it; otherwise it asks */
+        var asks = null;
         if (dir === "spend") {
-          var sub = matchSub(p.merchant, ctx.subs || [], memory);
+          var sub = matchSub(p.merchant, ctx.subs || [], memory, amount);
           if (sub) {
-            /* the whole envelope was paid in one go this month, before the list existed */
-            var bulk = Calc.billId(month, sub.env);
-            if ((ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
+            var close = Math.abs(amount - Number(sub.amount)) <= Math.max(1, Number(sub.amount) * 0.05);
             var sid = "sub-" + month + "-" + sub.id;
             var sp = (ctx.payments || []).filter(function (x) { return x.id === sid && !x.del; })[0];
-            var flag = same(sub.amount, amount) ? "" : "price";
-            if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag };
-            return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
+            /* already confirmed by a bank message: this one is another charge */
+            var taken = sp && (ctx.linked || {})[sid];
+            var usual = sp ? sp.acct : ctx.subAcct ? ctx.subAcct(sub, month) : sub.acct || (envs.filter(function (x) { return x.id === sub.env; })[0] || {}).home_acct;
+            /* the whole envelope was paid in one go this month, before the list existed */
+            var bulk = Calc.billId(month, sub.env);
+            if (close && (ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
+            /* typed by hand already: the message is that payment (matched below), never a second one */
+            var byHand = (ctx.payments || []).some(function (x) {
+              return !x.del && x.source === "app" && !(ctx.linked || {})[x.id] && x.acct === src.id && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
+            });
+            if (!taken && !byHand) {
+              if (!close || (usual && usual !== src.id)) asks = sub;
+              else {
+                var flag = same(sub.amount, amount) ? "" : "price";
+                if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag };
+                return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
+              }
+            }
           }
         }
 
@@ -487,24 +520,29 @@
         var linked = ctx.linked || {};
         var found = (ctx.payments || []).filter(function (x) {
           if (x.del || linked[x.id] || x.source === "sms") return false;
+          if (asks && x.id === "sub-" + month + "-" + asks.id) return false;
           /* a fill-up or service from Car counts whichever card paid it */
           var inAcct = x.acct === src.id || heldIds.indexOf(x.env) >= 0 || x.source === "car";
           return inAcct && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
         })[0];
-        if (found) return { status: "match", ref: found.id };
+        /* a fill-up logged in Car from another account but paid with the card moves to the card */
+        if (found) return { status: "match", ref: found.id, fix: card && found.source === "car" && found.acct !== src.id ? { acct: src.id } : undefined };
 
         /* a Household trip paid with this account's card */
         var trip = (ctx.trips || []).filter(function (tr) {
-          return tr.status === "done" && tr.budget !== "skipped" && same(tr.total, amount) && near(tr.date, date, 1) && (heldIds.indexOf(tr.env) >= 0 || !tr.env);
+          return tr.status === "done" && tr.budget !== "skipped" && same(tr.total, amount) && near(tr.date, date, 1) && (card || heldIds.indexOf(tr.env) >= 0 || !tr.env);
         })[0];
         if (trip) {
-          if (trip.budget === "posted") return { status: "match", ref: trip.budget_ref };
-          var tenv = trip.env && heldIds.indexOf(trip.env) >= 0 ? trip.env : heldIds.length === 1 ? heldIds[0] : "";
+          if (trip.budget === "posted") return { status: "match", ref: trip.budget_ref, fix: card ? { acct: src.id } : undefined };
+          var tenv = trip.env && (card || heldIds.indexOf(trip.env) >= 0) ? trip.env : heldIds.length === 1 ? heldIds[0] : "";
           if (tenv) return { status: "match", ref: "trip-" + trip.id, postTrip: { trip: trip.id, env: tenv, acct: src.id } };
         }
 
+        /* might be a listed subscription, but not surely: ask. A Visa charge from the first Visa cycle asks in Not sorted */
+        if (asks && !noGuess) return { status: "review", reason: "spend", acct: src.id, sub: asks.id, what: p.merchant || asks.name, key: "" };
+
         /* learned before */
-        var mem = memory[memoryKey("merchant", src.id, p.merchant)];
+        var mem = noGuess ? null : memory[memoryKey("merchant", src.id, p.merchant)];
         if (mem && envs.some(function (x) { return x.id === mem; })) {
           return { status: "post", payment: payment(sms, src, mem, dir === "income" ? -amount : amount, date, p.merchant, dir) };
         }
@@ -522,12 +560,22 @@
     return { status: "unread" };
   }
 
+  function fromCardCycle(ctx, src, month) {
+    return !!(src && ctx.card && src.id === ctx.card && ctx.visaFrom && month >= ctx.visaFrom);
+  }
+
+  /* something posted on the card that the bank says was paid from another account */
+  function paidElsewhere(ctx, row, src, month) {
+    if (!src || !ctx.card || row.acct !== ctx.card || src.id === ctx.card || !(ctx.visaOn && ctx.visaOn(month))) return undefined;
+    return { acct: src.id };
+  }
+
   function hoursSince(ts, now) {
     if (!ts) return 0;
     return (Date.parse(now) - Date.parse(ts)) / 3600000;
   }
 
-  function matchSub(merchant, subs, memory) {
+  function matchSub(merchant, subs, memory, amount) {
     var b = bare(merchant);
     if (!b) return null;
     var viaMemory = memory["sub|" + b];
@@ -536,10 +584,12 @@
       var m = list.filter(function (s) { return s.id === viaMemory; })[0];
       if (m) return m;
     }
+    /* one shop can bill several (Apple): the nearest price is the one meant */
+    function off(s) { return Math.abs(Number(s.amount) - amount); }
     return list.filter(function (s) {
       var words = bare(s.merchant || s.name);
       return words && (b.indexOf(words) >= 0 || words.indexOf(b) >= 0);
-    })[0] || null;
+    }).sort(function (x, y) { return off(x) - off(y); })[0] || null;
   }
 
   function payment(sms, acct, env, amount, date, note, kind) {

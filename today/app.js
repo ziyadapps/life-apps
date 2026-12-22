@@ -9,7 +9,7 @@
   "use strict";
 
   var h = Kit.h;
-  var BUDGET_TABLES = ["envelopes", "accounts", "splits", "months", "budgets", "payments", "moves", "reserves", "reserve_moves", "planned", "settings"];
+  var BUDGET_TABLES = ["envelopes", "accounts", "splits", "months", "budgets", "payments", "moves", "reserves", "reserve_moves", "planned", "settings", "vshares"];
   var S = { budget: null, household: null, car: null, main: null };
 
   function today() {
@@ -91,14 +91,11 @@
     /* allowance today */
     var daily = model.index.envs.filter(function (e) { return e.active !== "no" && Calc.num(e.daily_cap) > 0; });
     daily.forEach(function (e) {
-      var spent = data.payments
-        .filter(function (p) {
-          var pe = Calc.findEnv(model.index, p.env);
-          return pe && pe.id === e.id && Calc.dateOf(p) === t0 && p.kind !== "opening";
-        })
-        .reduce(function (s, p) { return s + Calc.num(p.amount); }, 0);
+      /* the same figures Budget uses, card charges sorted to this envelope included */
+      var spent = (model.spentBy.env[e.id] || {})[t0] || 0;
+      if (Calc.visaOn(data, M)) spent = Math.max(0, spent);
       var left = Calc.r2(Calc.num(e.daily_cap) - spent);
-      var monthLeft = mo && mo.env[e.id] ? mo.env[e.id].left : 0;
+      var monthLeft = mo && mo.env[e.id] ? Calc.leftOf(mo.env[e.id]) : 0;
       main.appendChild(
         card(e.name + " today", [
           h("span", { class: "big" + (left < 0 ? " neg" : "") }, money(left)),
@@ -120,6 +117,8 @@
         var date = Calc.billDate(m, e);
         if (!date || date < t0 || date > horizon || !Calc.num(b[e.id])) return;
         var paid = data.payments.some(function (p) {
+          var c = model.card && Calc.visaOn(data, Calc.monthOf(Calc.dateOf(p))) ? Calc.cardCharge(model.index, model.card, p) : null;
+          if (c) return Calc.monthOf(Calc.dateOf(p)) === m && c.parts.some(function (x) { return x.env === e.id; });
           var pe = Calc.findEnv(model.index, p.env);
           return pe && pe.id === e.id && Calc.monthOf(Calc.dateOf(p)) === m;
         });
