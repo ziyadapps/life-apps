@@ -3871,7 +3871,11 @@
     }
 
     if (r.reason === "link" || r.reason === "link-bank") {
-      var label = r.reason === "link" ? "Which account is " + (BANK_NAMES[r.bank] || "") + " " + r.number + "?" : "Which account sends these " + (BANK_NAMES[r.bank] || r.bank) + " messages?";
+      /* what an answer here is remembered by; a shop's message may have neither a number nor a bank */
+      var token = r.reason === "link" ? r.number : r.bank;
+      var bankName = BANK_NAMES[r.bank] || r.bank || "";
+      var label = !token ? "Which account is this message about?" : r.reason === "link" ? "Which account is " + (bankName || "number") + " " + r.number + "?" : "Which account sends these " + bankName + " messages?";
+      var dismiss = function () { S.hub.put("sms", { id: r.id, status: "ignored", why: "dismissed" }); render(); };
       var opts = acctOptions(true, "Choose").concat([{ value: "*ignore", label: "Not in the books (ignore it)" }]);
       var sel = select(opts, "", { "aria-label": label, class: "select sms-link" });
       box.appendChild(h("p", { class: "note" }, label));
@@ -3880,7 +3884,13 @@
       box.appendChild(msg);
       box.appendChild(h("div", { class: "btn-row" }, h("button", { class: "btn btn-primary", type: "button", onclick: function () {
         if (!sel.value) { msg.textContent = "Choose an account."; return; }
-        var token = r.reason === "link" ? r.number : r.bank;
+        /* no number on the message, so nothing to remember an "ignore" by: this one message only */
+        if (sel.value === "*ignore" && (r.reason === "link-bank" || !token)) return dismiss();
+        if (!token) {
+          /* nothing to remember, so the account chosen is for this one message only */
+          S.hub.put("sms", r.kind === "card_payment" ? { id: r.id, status: "move", from_acct: "", to_acct: sel.value } : { id: r.id, reason: /refund|reversal/.test(r.kind) ? "money-in" : "spend", acct: sel.value });
+          return render();
+        }
         if (sel.value === "*ignore") {
           S.hub.put("settings", { id: "sms_ignore", value: smsIgnore().concat([token]).join(" ") });
         } else {
@@ -3891,7 +3901,7 @@
         }
         rereadWhere(function (x) { return x.reason === r.reason && (x.number === r.number && x.bank === r.bank); });
         render();
-      } }, "Save")));
+      } }, "Save"), h("button", { class: "btn btn-quiet", type: "button", onclick: dismiss }, "Dismiss")));
       return box;
     }
 

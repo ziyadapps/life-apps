@@ -283,16 +283,53 @@
   /*  fuel                                                             */
   /* ---------------------------------------------------------------- */
 
+  /*
+   * A bank payment that was not fuel: it leaves Car's waiting list only (the
+   * payment in Budget stays). Undo is offered for a few seconds.
+   */
+  var undoTimer = null;
+  var removed = []; /* what Undo puts back: everything removed while the bar is up */
+  var tapped = false;
+  function hideUndo() {
+    removed = [];
+    var el = document.getElementById("undo");
+    if (el) el.remove();
+    clearTimeout(undoTimer);
+  }
+
+  function notFuel(rows) {
+    /* the next row slides under the finger: a second tap right after one is not meant */
+    if (tapped) return;
+    tapped = true;
+    setTimeout(function () { tapped = false; }, 600);
+    var all = removed.concat(rows);
+    function mark(rows, done) {
+      S.hub.putMany(rows.map(function (b) { return { table: "bank", row: { id: b.id, done: done } }; }));
+    }
+    mark(rows, new Date().toISOString());
+    hideUndo();
+    removed = all;
+    document.body.appendChild(h("div", { id: "undo", class: "undo", role: "status" }, h("span", null, all.length === 1 ? "Removed. It stays in Budget" : all.length + " removed. They stay in Budget"),
+      h("button", { type: "button", class: "btn btn-quiet", onclick: function () {
+        hideUndo();
+        mark(all, "");
+        render();
+      } }, "Undo")));
+    undoTimer = setTimeout(hideUndo, 7000);
+  }
+
   function viewFuel(main) {
     main.appendChild(h("div", null, title("Fuel", "From one full tank to the next shows your real km a litre. A tank that was not filled to the top is added into the next full one.")));
     var bank = S.data.bank.filter(function (b) { return !b.done; }).sort(function (a, b) { return a.date < b.date ? 1 : -1; });
     if (bank.length) {
       var bl = h("div", { class: "list", id: "bank" });
       bank.forEach(function (b) {
-        bl.appendChild(h("a", { class: "row-link", href: "#/fill?bank=" + encodeURIComponent(b.id) },
-          h("div", { class: "row-main" }, h("span", { class: "row-title" }, money(b.amount) + ", " + day(b.date)), h("span", { class: "row-sub" }, (b.merchant || "Fuel") + ". Add the odometer and litres")), chevron()));
+        bl.appendChild(h("div", { class: "bank-row", "data-bank": b.id },
+          h("a", { class: "row-link", href: "#/fill?bank=" + encodeURIComponent(b.id) },
+            h("div", { class: "row-main" }, h("span", { class: "row-title" }, money(b.amount) + ", " + day(b.date)), h("span", { class: "row-sub" }, (b.merchant || "Fuel") + ". Add the odometer and litres")), chevron()),
+          h("button", { class: "btn not-fuel", type: "button", onclick: function () { notFuel([b]); render(); } }, "Not fuel")));
       });
-      main.appendChild(section("From the bank", bl));
+      main.appendChild(section("From the bank", [bl, bank.length > 1 ? h("div", { class: "btn-row", style: "margin-top:10px" }, Kit.confirmButton("None of these is fuel", "Tap again: none is fuel", function () { notFuel(bank); render(); })) : null]));
     }
     var fs = C.fills(S.data);
     var list = h("div", { class: "list", id: "fills" });
@@ -391,6 +428,10 @@
       Kit.toast(f && f.kmPerL ? "Logged. " + f.kmPerL.toFixed(1) + " km a litre since the last full tank" : "Logged " + money(out.cost));
       go(bank || row ? "/fuel" : "/");
     }, "f-save")));
+    if (bank && !row) {
+      hideUndo(); /* an earlier bar would sit on the button below */
+      main.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, h("button", { class: "btn", type: "button", id: "f-notfuel", onclick: function () { notFuel([bank]); go("/fuel"); } }, "Not fuel")));
+    }
     if (row) {
       main.appendChild(h("div", { class: "btn-row", style: "margin-top:12px" }, Kit.confirmButton("Delete fill-up", "Tap again to delete", function () {
         S.hub.put("fuel", { id: row.id, del: new Date().toISOString(), budget: row.budget === "posted" ? "remove" : row.budget || "" });

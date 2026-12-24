@@ -561,3 +561,13 @@ a.btn {
 a.btn.btn-primary {
   color: var(--accent-ink);
 }
+
+/* a bank payment waiting for its fill-up, with its own way out */
+.bank-row { display: flex; align-items: center; gap: 8px; padding-inline-end: 10px; }
+.bank-row + .bank-row { border-top: 1px solid var(--line); }
+.bank-row .row-link { flex: 1; min-width: 0; }
+.bank-row .not-fuel { flex: none; min-height: 44px; padding-inline: 10px; font-size: 13px; }
+
+/* undo bar, as in Budget */
+.undo { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 11; display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 32px); padding: 4px 6px 4px 14px; border-radius: 12px; background: var(--ink); color: var(--ground); font-size: 14px; }
+.undo .btn { min-height: 44px; min-width: 64px; color: inherit; font-weight: 700; text-decoration: underline; }
