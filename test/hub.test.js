@@ -49,4 +49,16 @@ test("bringing back a deleted row lists del", function () {
   assert.deepStrictEqual(hub.outbox["x/r"].changed.sort(), ["a", "del"]);
 });
 
+test("undone and skipped do not survive a later write; a bill's deleted row is never cleaned away", function () {
+  var hub = new Hub("t5");
+  hub.put("payments", { id: "bill-2027-01-x", del: "2026-01-01T00:00:00Z", skipped: "yes" });
+  hub.put("payments", { id: "other", del: "2026-01-01T00:00:00Z" });
+  hub.outbox = {};
+  hub.prune();
+  assert.ok(hub.raw("payments", "bill-2027-01-x"), "kept");
+  assert.ok(!hub.raw("payments", "other"), "cleaned");
+  hub.put("payments", { id: "bill-2027-01-x", amount: 5 });
+  assert.strictEqual(hub.raw("payments", "bill-2027-01-x").skipped, "");
+});
+
 T.run("hub.test.js");

@@ -84,14 +84,14 @@
   /* ---------------------------------------------------------------- */
 
   var NUM = "([0-9][0-9,]*(?:\\.[0-9]+)?)";
-  var CUR = "(?:SAR|SR|ر\\.?\\s?س|ريال)";
+  var CUR = "(?:SAR|SR|ر\\.?\\s?س(?![ء-ي])|ريال)";
 
   function toNumber(s) {
     return Math.round(Number(String(s).replace(/,/g, "")) * 100) / 100;
   }
 
   /** The amount: the first sum of money in the message that is not the balance. */
-  function amountOf(t) {
+  function amountOf(t, abroad) {
     /* an international charge: what is due includes the fees, so it beats the converted amount */
     var due = t.match(new RegExp("(?:ال)?[اأإ]جمالي(?:\\s+(?:ال)?مبلغ(?:\\s+(?:ال)?مستحق)?|\\s+(?:ال)?مستحق)\\s*:?\\s*(?:" + CUR + "\\s*:?\\s*)?" + NUM + "(?![0-9])(?!\\s*(?:" + FOREIGN + "))"));
     if (due && toNumber(due[1]) > 0) return toNumber(due[1]);
@@ -99,12 +99,19 @@
     var re1 = new RegExp(CUR + "\\s*:?\\s*" + NUM, "g");
     var re2 = new RegExp(NUM + "\\s*" + CUR, "g");
     var m;
-    while ((m = re1.exec(t))) found.push({ at: m.index, v: m[1] });
-    while ((m = re2.exec(t))) found.push({ at: m.index, v: m[1] });
+    /* abroad, with the fee lines skipped, a currency at the end of one line never takes the next line's number */
+    while ((m = re1.exec(t))) if (!(abroad && m[0].indexOf("\n") >= 0)) found.push({ at: m.index, len: m[0].length, v: m[1] });
+    while ((m = re2.exec(t))) if (!(abroad && m[0].indexOf("\n") >= 0)) found.push({ at: m.index, len: m[0].length, v: m[1] });
     found.sort(function (a, b) { return a.at - b.at; });
     for (var i = 0; i < found.length; i++) {
       var before = t.slice(Math.max(0, found[i].at - 10), found[i].at);
       if (/رصيد|balance|bal\b|avail/i.test(before)) continue;
+      /* a charge in another currency: a fee on its own is not what was paid, and neither is what is left */
+      var onLine = t.slice(t.lastIndexOf("\n", found[i].at) + 1, found[i].at);
+      if (abroad && /رصيد[^0-9]*$/.test(onLine)) continue;
+      if (abroad && /(رسوم|الرسوم|ضريبة|الضريبة|\bfees?\b|\bVAT\b|\btax\b)[^\n0-9]{0,20}$/i.test(before)) continue;
+      /* the same fee written the other way round: "SAR 0.95 :رسوم" */
+      if (abroad && /^\s*:\s*(رسوم|الرسوم|ضريبة|الضريبة|fees?\b|VAT\b|tax\b)/i.test(t.slice(found[i].at + found[i].len))) continue;
       /* "Card 1234 SAR 45.00": the 4 digits after a card word are the card, not the amount */
       if (/(card|acct|account|بطاقة|البطاقة|حساب|الحساب|ending|\*)\s*:?\s*\**$/i.test(before) && /^\d{4}$/.test(found[i].v)) continue;
       return toNumber(found[i].v);
@@ -128,6 +135,12 @@
     m = t.match(new RegExp("\\$\\s*" + NUM));
     if (m) return { currency: "USD", amount: toNumber(m[1]) };
     return null;
+  }
+
+  /* the fee the message itself shows, 0 when it shows none */
+  function feeOf(t) {
+    var m = t.match(new RegExp("(?:رسوم|\\bfees?\\b)[^\\n0-9]{0,20}?" + NUM, "i"));
+    return m ? toNumber(m[1]) : 0;
   }
 
   function balanceOf(t) {
@@ -160,7 +173,8 @@
       var m = lines[i].match(/^(?:لدى|لـ|ل|من)\s*:?\s*\**\s*\.*\s*(.+)$/);
       if (!m) continue;
       var v = m[1].trim();
-      if (/^\d/.test(v) || /^(مدى|فيزا|apple|ابل)/i.test(v)) continue;
+      /* "Apple Pay" is how it was paid; a shop whose name starts with apple is a shop */
+      if (/^\d/.test(v) || /^(مدى|فيزا|(apple|ابل|أبل)\s*(pay|باي))/i.test(v)) continue;
       v = v.replace(/\s*(مدى|فيزا)[\s\S]*$/, "").replace(/^\.+/, "").trim();
       if (/[A-Za-z؀-ۿ]/.test(v)) return v;
     }
@@ -220,12 +234,18 @@
   }
 
   function typeOf(t) {
+    if (/رمز\s*(مؤقت|التفعيل|التحقق|الدخول)?\s*:?\s*\d{4,6}(?!\d)|\b\d{4,6}\b[^\n]*\b(verification|login) code\b/i.test(t)) return "code";
+    /* "code: 123456" alone is a one time code; inside a purchase it is its approval number */
+    var bought = /^(شراء|(pos |online |international )?purchase\b)/i.test(t) && !/otp|verification|do not share|one.?time|لا تشارك/i.test(t);
+    if (!bought && /\bcode\s*:\s*\d{4,6}(?!\d)/i.test(t)) return "code";
     if (/تم دخولك|رمز التحقق|رمز الدخول لمرة|كلمة المرور|تمت (ا|إ)ضافة المستفيد|OTP/i.test(t)) return "ignore";
-    /* a declined attempt moved no money; a reversal gives money back */
-    if (/رفض|مرفوض|declined|rejected|not approved/i.test(t)) return "declined";
+    /* a failed attempt moved no money; a reversal gives money back */
+    if (/رفض|مرفوض|رصيد(ك)? غير كاف|غير ناجح|لم تتم|فشل|تعذر|لم يتم (تنفيذ|[اإ]تمام)|لم تنفذ|لم تكتمل|declined|rejected|not approved|insufficient|\bfailed\b|unsuccessful|(could|was) ?n[o']t (be )?(completed|processed)|unable to (complete|process)/i.test(t)) return "declined";
+    /* a bill that was issued is not a bill that was paid */
+    if (/صدور فاتور|فاتورة جديدة|new (bill|invoice)|(bill|invoice) (has been |is )?(issued|ready)/i.test(t)) return "notice";
     if (/عكس|reversal|reversed/i.test(t)) return "reversal";
     if (/رواتب|راتب|\bsalary\b/i.test(t)) return "salary";
-    if (/حوالة بين حساباتك/.test(t)) return "own_transfer";
+    if (/حوالة بين حساباتك|بطاقة[^\n:]*:\s*تحويل/.test(t)) return "own_transfer";
     if (/سداد فاتورة/.test(t)) return "bill";
     if (/بطاقة\s*(فيزا|ائتمانية|ماستركارد)?\s*:?\s*سداد/.test(t)) return "card_payment";
     if (/حوالة\s*(داخلية|محلية|دولية)?\s*صادرة/.test(t)) return "transfer_out";
@@ -250,8 +270,9 @@
       bank: bank,
       type: type,
       foreign: foreign,
-      amount: amountOf(t),
+      amount: amountOf(t, !!foreign),
       balance: balanceOf(t),
+      fee: feeOf(t),
       date: dateOf(t, arrived),
       time: time,
       from: nums.from,
@@ -267,6 +288,12 @@
         out.to = [acctNum];
         out.from = out.from.filter(function (n) { return n !== acctNum; });
       }
+    }
+    /* money taken off a card into an account: the card is where it came from */
+    var cardOut = t.match(/من\s*بطاقة\s*:?\s*\**(\d{4})[\s\S]*الى\s*حساب\s*:?\s*\**(\d{4})/);
+    if (type === "own_transfer" && cardOut) {
+      out.from = [cardOut[1]];
+      out.to = [cardOut[2]];
     }
     if (type === "card_payment" && !out.to.length) {
       out.to = out.from;
@@ -313,6 +340,16 @@
 
   function isPayday(date) {
     return Calc.range(Calc.monthOf(date)).start === date;
+  }
+
+
+  /* only a shop that sells fuel: by its name, or one he has put in the fill's envelope before */
+  function stationLike(ctx, shop, envId) {
+    if (!shop) return false;
+    if (/station|petrol|fuel|gas\b|محطة|وقود|بنزين|المحروقات/i.test(shop)) return true;
+    var memory = ctx.memory || {};
+    return Object.keys(memory).some(function (k) { return memory[k] === envId && k === memoryKey("merchant", k.split("|")[0], shop); }) ||
+      (ctx.payments || []).some(function (x) { return !x.del && x.env === envId && x.source === "sms" && x.note === shop; });
   }
 
   var BILLERS = [
@@ -365,9 +402,13 @@
     var month = date ? Calc.monthOf(date) : "";
 
     if (p.type === "ignore") return { status: "ignored", why: "notice" };
+    if (p.type === "code") return { status: "ignored", why: "code" };
     if (p.type === "salary") return { status: "ignored", why: "salary" };
-    /* a declined purchase never happened: nothing to log */
-    if (p.type === "declined") return { status: "ignored", why: "declined", note: "Declined by the bank" + (p.merchant ? " at " + p.merchant : "") };
+    /* a failed payment or a bill notice never posts, and is not dropped either: it waits for him */
+    if (p.type === "declined" || p.type === "notice") {
+      var on = p.from[0] ? accountByNumber(accounts, p.from[0]) : accountByName(accounts, p.bank);
+      return { status: "review", reason: p.type === "declined" ? "failed" : "notice", acct: on ? on.id : "", what: p.merchant || p.biller || "" };
+    }
     /* money in another currency: the riyal amount is not in the message, so it waits for a look */
     if (p.foreign && !(amount > 0) && p.type !== "unknown" && date) {
       var fsrc = p.from[0] ? accountByNumber(accounts, p.from[0]) : null;
@@ -436,10 +477,21 @@
         if (!src && fromNum && !srcIgnored) return link(fromNum);
         if (dst) return moveOrReview(src, dst);
         var known = memory[memoryKey("to", "", toNum)];
-        if (known && envs.some(function (e) { return e.id === known; })) {
-          return { status: "post", payment: payment(sms, src, known, amount, date, "Transfer to " + toNum, "spend") };
+        if (known && !envs.some(function (e) { return e.id === known; })) known = "";
+        var what = "Transfer to " + toNum;
+        var sent = lookFor(ctx, sms, p, src, { how: "transfer", env: known || "" });
+        if (sent.yes) return settle(ctx, sms, src, sent.yes, sent, amount, date, what, { what: what });
+        var maybe = sent.ask[0];
+        if (known) {
+          if (maybe && maybe.type !== "due") return asked(src, maybe, what, sent);
+          if (envs.some(function (e) { return e.id === known && e.kind === "bill"; }) && taken(ctx, known, date)) {
+            return { status: "review", reason: "again", acct: src ? src.id : "", what: what, env: known };
+          }
+          return { status: "post", payment: payment(sms, src, known, amount, date, what, "spend") };
         }
-        return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("to", "", toNum), what: "Transfer to " + toNum };
+        /* a bill still expected is offered on the card; anything already recorded is asked about */
+        if (maybe && (!maybe.bill || maybe.type !== "due")) return asked(src, maybe, what, sent);
+        return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("to", "", toNum), what: what, bill: maybe ? maybe.id : "" };
       }
 
       case "bill": {
@@ -448,22 +500,16 @@
         var noGuess = fromCardCycle(ctx, src, month);
         var be = memory[memoryKey("biller", "", p.biller)];
         var e = be ? envs.filter(function (x) { return x.id === be; })[0] : billerEnv(p.biller, envs);
-        if (onCard) {
-          var posted = e && (ctx.payments || []).filter(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; })[0];
-          if (posted) return { status: "update", ref: posted.id, amount: amount, was: Number(posted.amount), env: e.id, fix: { acct: src.id } };
-          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
-        }
-        /* from the first Visa cycle no card charge is placed by who billed it; a bill already posted is still matched */
-        if (noGuess && !(e && (ctx.payments || []).some(function (x) { return x.id === Calc.billId(month, e.id) && !x.del; }))) {
-          return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
-        }
-        if (!e) return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("biller", "", p.biller), what: p.biller };
-        if (e.kind === "bill") {
-          var bid = Calc.billId(month, e.id);
-          var existing = (ctx.payments || []).filter(function (x) { return x.id === bid && !x.del; })[0];
-          if (existing) return { status: "update", ref: bid, amount: amount, was: Number(existing.amount), env: e.id, fix: paidElsewhere(ctx, existing, src, month) };
-          return { status: "post", payment: Object.assign(payment(sms, src, e.id, amount, date, p.biller, "bill"), { id: bid }) };
-        }
+        var hit = lookFor(ctx, sms, p, src, { how: "bill", env: e ? e.id : "" });
+        if (hit.yes) return settle(ctx, sms, src, hit.yes, hit, amount, date, p.biller, { what: p.biller });
+        var close = hit.ask[0];
+        if (close && close.type !== "due" && (e || !close.bill)) return asked(src, close, p.biller, hit);
+        if (e && e.kind === "bill" && taken(ctx, e.id, date)) return { status: "review", reason: "again", acct: src ? src.id : "", what: p.biller, env: e.id };
+        if (onCard) return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        /* from the first Visa cycle no card charge is placed by who billed it */
+        if (noGuess) return { status: "post", payment: payment(sms, src, ctx.cardEnv, amount, date, p.biller, "spend") };
+        if (!e) return { status: "review", reason: "spend", acct: src ? src.id : "", key: memoryKey("biller", "", p.biller), what: p.biller, bill: close ? close.id : "" };
+        if (e.kind === "bill") return { status: "post", payment: Object.assign(payment(sms, src, e.id, amount, date, p.biller, "bill"), { id: free(ctx, Calc.billId(month, e.id), sms) }) };
         return { status: "post", payment: payment(sms, src, e.id, amount, date, p.biller, "spend") };
       }
 
@@ -488,49 +534,22 @@
 
         /* a subscription on the list. It is only taken for it by itself when the price is about
            the listed one and the card or account is the one that pays it; otherwise it asks */
-        var asks = null;
-        if (dir === "spend") {
-          var sub = matchSub(p.merchant, ctx.subs || [], memory, amount);
-          if (sub) {
-            var close = Math.abs(amount - Number(sub.amount)) <= Math.max(1, Number(sub.amount) * 0.05);
-            var sid = "sub-" + month + "-" + sub.id;
-            var sp = (ctx.payments || []).filter(function (x) { return x.id === sid && !x.del; })[0];
-            /* already confirmed by a bank message: this one is another charge */
-            var taken = sp && (ctx.linked || {})[sid];
-            var usual = sp ? sp.acct : ctx.subAcct ? ctx.subAcct(sub, month) : sub.acct || (envs.filter(function (x) { return x.id === sub.env; })[0] || {}).home_acct;
-            /* the whole envelope was paid in one go this month, before the list existed */
-            var bulk = Calc.billId(month, sub.env);
-            if (close && (ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
-            /* typed by hand already: the message is that payment (matched below), never a second one */
-            var byHand = (ctx.payments || []).some(function (x) {
-              return !x.del && x.source === "app" && !(ctx.linked || {})[x.id] && x.acct === src.id && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
-            });
-            if (!taken && !byHand) {
-              if (!close || (usual && usual !== src.id)) asks = sub;
-              else {
-                var flag = same(sub.amount, amount) ? "" : "price";
-                if (sp) return { status: "update", ref: sid, amount: amount, was: Number(sp.amount), env: sub.env, sub: sub.id, flag: flag };
-                return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
-              }
-            }
-          }
+        var sub = dir === "spend" ? matchSub(p.merchant, ctx.subs || [], memory, amount) : null;
+        var near5 = !!sub && Math.abs(amount - Number(sub.amount)) <= Math.max(1, Number(sub.amount) * 0.05);
+        var flag = sub && !same(sub.amount, amount) ? "price" : "";
+        /* the whole envelope was paid in one go this month, before the list existed */
+        if (near5) {
+          var bulk = Calc.billId(month, sub.env);
+          if ((ctx.payments || []).some(function (x) { return x.id === bulk && !x.del; })) return { status: "match", ref: bulk, sub: sub.id };
         }
 
-        /* already in the books: logged by hand or posted from Household */
-        var linked = ctx.linked || {};
-        var found = (ctx.payments || []).filter(function (x) {
-          if (x.del || linked[x.id] || x.source === "sms") return false;
-          if (asks && x.id === "sub-" + month + "-" + asks.id) return false;
-          /* a fill-up or service from Car counts whichever card paid it */
-          var inAcct = x.acct === src.id || heldIds.indexOf(x.env) >= 0 || x.source === "car";
-          return inAcct && same(Math.abs(Number(x.amount)), amount) && near(Calc.dateOf(x), date, 2);
-        })[0];
-        /* a fill-up logged in Car from another account but paid with the card moves to the card */
-        if (found) return { status: "match", ref: found.id, fix: card && found.source === "car" && found.acct !== src.id ? { acct: src.id } : undefined };
+        var seen = lookFor(ctx, sms, p, src, { how: "shop", out: dir === "spend", env: dir === "spend" ? shopEnv(ctx, src, p.merchant) : "", sub: sub ? sub.id : "" });
+        if (seen.yes) return settle(ctx, sms, src, seen.yes, seen, amount, date, sub ? sub.name : p.merchant, seen.yes.sub ? { sub: seen.yes.sub, flag: flag, what: p.merchant } : { what: p.merchant });
 
         /* a Household trip paid with this account's card */
-        var trip = (ctx.trips || []).filter(function (tr) {
-          return tr.status === "done" && tr.budget !== "skipped" && same(tr.total, amount) && near(tr.date, date, 1) && (card || heldIds.indexOf(tr.env) >= 0 || !tr.env);
+        var trip = dir === "spend" && (ctx.trips || []).filter(function (tr) {
+          var ref = tr.budget === "posted" ? tr.budget_ref : "trip-" + tr.id;
+          return tr.status === "done" && tr.budget !== "skipped" && !(ctx.linked || {})[ref] && same(tr.total, amount) && near(tr.date, date, 1) && (card || heldIds.indexOf(tr.env) >= 0 || !tr.env);
         })[0];
         if (trip) {
           if (trip.budget === "posted") return { status: "match", ref: trip.budget_ref, fix: card ? { acct: src.id } : undefined };
@@ -538,8 +557,31 @@
           if (tenv) return { status: "match", ref: "trip-" + trip.id, postTrip: { trip: trip.id, env: tenv, acct: src.id } };
         }
 
+        /* might be money already in the books: asked, never counted twice by itself. A listed
+           subscription asks below; a card charge asks in Not sorted, which offers what posted */
+        var doubt = seen.ask.filter(function (r) {
+          return r.type !== "due" && !((r.type === "self" || r.type === "tap") && (r.sub || noGuess));
+        })[0];
+        if (doubt) return asked(src, doubt, p.merchant || "", seen);
+
+        var asks = null;
+        if (sub) {
+          var sid = "sub-" + month + "-" + sub.id;
+          var there = (ctx.payments || []).filter(function (x) { return x.id === sid && !x.del; })[0];
+          var usual = there ? there.acct : ctx.subAcct ? ctx.subAcct(sub, month) : sub.acct || (envs.filter(function (x) { return x.id === sub.env; })[0] || {}).home_acct;
+          /* already confirmed this month: this one is another charge */
+          if (!there || !(ctx.linked || {})[sid]) {
+            if (!near5 || (usual && usual !== src.id)) asks = sub;
+            else if (!there) return { status: "post", payment: Object.assign(payment(sms, src, sub.env, amount, date, sub.name, "spend"), { id: sid, sub: sub.id }), sub: sub.id, flag: flag };
+          }
+        }
+
         /* might be a listed subscription, but not surely: ask. A Visa charge from the first Visa cycle asks in Not sorted */
         if (asks && !noGuess) return { status: "review", reason: "spend", acct: src.id, sub: asks.id, what: p.merchant || asks.name, key: "" };
+
+        /* a subscription row already tapped or posted that the price and account do not set apart */
+        var again = !noGuess && seen.ask.filter(function (r) { return r.sub && (r.type === "self" || r.type === "tap"); })[0];
+        if (again) return asked(src, again, p.merchant || "", seen);
 
         /* learned before */
         var mem = noGuess ? null : memory[memoryKey("merchant", src.id, p.merchant)];
@@ -560,6 +602,81 @@
     return { status: "unread" };
   }
 
+  /* every row the message's money could be, settled by the one rule in calc.js */
+  function lookFor(ctx, sms, p, src, more) {
+    var n = Object.assign({ out: true, amount: p.amount, acct: src ? src.id : "", date: p.date, fee: p.fee, env: "", sub: "" }, more);
+    var not = {};
+    String(sms.notsame || "").split(",").forEach(function (x) { if (x) not[x] = 1; });
+    var month = Calc.monthOf(p.date);
+    var rows = Calc.moneyRows({ payments: ctx.payments, envs: ctx.envs, linked: ctx.linked, not: not, acct: n.acct,
+      expected: (ctx.expected || []).filter(function (x) { return x.month <= month; }) });
+    /* a trip or a Car entry paid with the card may name another account */
+    var card = src && src.id === ctx.card && ctx.visaOn && ctx.visaOn(month);
+    rows.forEach(function (r) {
+      if (r.type === "typed" && ctx.card && r.acct === ctx.card) r.onCard = true;
+      if (r.type === "trip") r.anyAcct = card || !r.env;
+      if (r.type === "fill") {
+        r.anyAcct = true;
+        r.station = stationLike(ctx, p.merchant, r.env);
+      }
+    });
+    var hit = Calc.pickSame(n, rows);
+    hit.how = n.how;
+    hit.due = rows.filter(function (r) { return r.type === "due"; });
+    return hit;
+  }
+
+  /* the message is this row: what to write */
+  function settle(ctx, sms, src, r, hit, amount, date, note, more) {
+    if (r.type === "due") {
+      var item = r.item;
+      var pay = paidBill(ctx, sms, src, item, amount, date, item.sub ? item.note : note);
+      if (item.sub) Object.assign(pay, { kind: "spend", sub: item.sub });
+      return Object.assign({ status: "post", payment: pay }, more || {});
+    }
+    var row = r.x;
+    var fix = {};
+    var late = null;
+    var closed = !!(ctx.closed && ctx.closed(Calc.monthOf(r.date)));
+    var other = src && row.acct !== src.id;
+    if (r.type === "tap" || r.type === "self") {
+      if (closed) {
+        return Math.abs(r.amount - amount) < 0.01 ? { status: "match", ref: r.id } : asked(src, r, more && more.what, hit);
+      }
+      var card = src && src.id === ctx.card && ctx.visaOn && ctx.visaOn(Calc.monthOf(date));
+      var move = other && (r.type === "tap" || card) ? { acct: src.id } : paidElsewhere(ctx, row, src, Calc.monthOf(date));
+      /* a transfer of the very amount adds nothing to what posted */
+      if (hit.how === "transfer" && Math.abs(r.amount - amount) < 0.01) return { status: "match", ref: r.id, fix: move };
+      return Object.assign({ status: "update", ref: r.id, amount: amount, was: Number(row.amount), env: r.env, fix: move }, more || {});
+    }
+    if (r.type === "typed" && r.bill) {
+      if (other) fix.acct = src.id;
+      if (row.kind !== "bill") fix.kind = "bill";
+      if (r.claims) {
+        fix.bill = r.claims.id;
+        late = r.claims;
+      }
+    } else if (other && r.type === "fill" && src.id === ctx.card && ctx.visaOn && ctx.visaOn(Calc.monthOf(date))) fix.acct = src.id;
+    if (closed) fix = {};
+    return { status: "match", ref: r.id, fix: Object.keys(fix).length ? fix : undefined, late: late };
+  }
+
+  /* not enough to go by: he is asked "same payment?" */
+  function asked(src, r, what, hit) {
+    var open = r.type === "typed" && r.bill ? ((hit && hit.due) || []).filter(function (x) { return x.env === r.env && !x.sub; })[0] : null;
+    var due = r.claims ? r.claims.id : open ? open.id : "";
+    /* a yes about a fill-up teaches the station, so the next one needs no question */
+    var key = r.type === "fill" && src && what ? memoryKey("merchant", src.id, what) : "";
+    /* the one asked about first, then any other it could be: a no moves on to the next */
+    var rest = ((hit && hit.ask) || []).filter(function (x) { return x.type !== "due" && x.id !== r.id; }).map(function (x) { return x.id; });
+    return { status: "review", reason: "same", acct: src ? src.id : "", what: what || "", env: r.env, same: [r.id].concat(rest).join(","), bill: due, key: key };
+  }
+
+  /* a new row never writes over one that is there */
+  function free(ctx, id, sms) {
+    return (ctx.payments || []).some(function (x) { return x.id === id && !x.del; }) ? "sms-" + sms.id : id;
+  }
+
   function fromCardCycle(ctx, src, month) {
     return !!(src && ctx.card && src.id === ctx.card && ctx.visaFrom && month >= ctx.visaFrom);
   }
@@ -573,6 +690,21 @@
   function hoursSince(ts, now) {
     if (!ts) return 0;
     return (Date.parse(now) - Date.parse(ts)) / 3600000;
+  }
+
+  /* the bill envelope a shop's name points to: a biller's name, or one he has put there before */
+  function shopEnv(ctx, src, merchant) {
+    if (!merchant) return "";
+    var bills = (ctx.envs || []).filter(function (e) { return e.kind === "bill"; });
+    var learned = (ctx.memory || {})[memoryKey("merchant", src.id, merchant)];
+    var e = bills.filter(function (x) { return x.id === learned; })[0] || billerEnv(merchant, bills);
+    return e ? e.id : "";
+  }
+
+  /* this cycle's bill already settled by a message: another payment is asked about */
+  function taken(ctx, envId, date) {
+    var id = Calc.billId(Calc.monthOf(date), envId);
+    return !!(ctx.linked || {})[id] && (ctx.payments || []).some(function (x) { return x.id === id && !x.del; });
   }
 
   function matchSub(merchant, subs, memory, amount) {
@@ -606,6 +738,38 @@
     };
   }
 
+  /* the row that records an expected bill as paid by this message; a closed month is never written to */
+  function paidBill(ctx, sms, src, item, amount, date, note) {
+    var own = Calc.monthOf(item.date);
+    var at = Calc.monthOf(date) === own || (ctx.closed && ctx.closed(own)) ? date : item.date;
+    return Object.assign(payment(sms, src, item.env, amount, at, note || "", "bill"), { id: item.id });
+  }
+
+  /** "out" money left an account, "in" it arrived, "" not one half of a transfer. */
+  function sideOf(p) {
+    if (p.type === "transfer_out") return "out";
+    if (p.type === "transfer_in" || p.type === "topup") return "in";
+    if (p.type === "own_transfer") return /صادرة/.test(p.text) ? "out" : /واردة/.test(p.text) ? "in" : "";
+    if ((p.type === "purchase" || p.type === "online") && WALLETS.test(p.merchant)) return "out";
+    return "";
+  }
+
+  /** The accounts a message names, for one that was never decided (a closed month). */
+  function sidesOf(p, accounts) {
+    function by(n) { var a = n ? accountByNumber(accounts, n) : null; return a ? a.id : ""; }
+    var from = by(p.from[0]);
+    var to = by(p.to[0]);
+    var wallet = accountByName(accounts, p.bank);
+    var w = wallet ? wallet.id : "";
+    if (!from && !p.from.length && /^(purchase|online|withdrawal|refund|reversal|transfer_out|declined|notice)$/.test(p.type)) from = w;
+    if (!to && !p.to.length && /^(topup|transfer_in)$/.test(p.type)) to = w;
+    if (!to && /^(purchase|online)$/.test(p.type) && WALLETS.test(p.merchant)) {
+      var mine = accountByName(accounts, p.merchant.split(" ")[0]);
+      to = mine ? mine.id : "";
+    }
+    return { from: from, to: to };
+  }
+
   /** A row id for a memory key (row ids are letters, digits, - and _ only). */
   function memoryId(key) {
     var h = 0x811c9dc5;
@@ -628,6 +792,9 @@
     memoryKey: memoryKey,
     accountByNumber: accountByNumber,
     accountByName: accountByName,
+    stationLike: stationLike,
+    sideOf: sideOf,
+    sidesOf: sidesOf,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = Sms;
   else root.Sms = Sms;

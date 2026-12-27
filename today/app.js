@@ -9,7 +9,7 @@
   "use strict";
 
   var h = Kit.h;
-  var BUDGET_TABLES = ["envelopes", "accounts", "splits", "months", "budgets", "payments", "moves", "reserves", "reserve_moves", "planned", "settings", "vshares"];
+  var BUDGET_TABLES = ["envelopes", "accounts", "splits", "months", "budgets", "payments", "moves", "reserves", "reserve_moves", "planned", "settings", "subs", "vshares", "advances"];
   var S = { budget: null, household: null, car: null, main: null };
 
   function today() {
@@ -104,6 +104,34 @@
       );
     });
 
+    /* bills and subscriptions past their day with no bank message or tap yet: the same list Budget shows */
+    var waiting = Calc.expectedList(data, t0, function (id) { return S.budget.raw("payments", id); })
+      .filter(function (x) { return x.date < t0; });
+    if (waiting.length) {
+      var lateList = h("div", { class: "lines" });
+      waiting.forEach(function (x) {
+        var name = (x.of ? x.of + " " : "") + (x.note || (model.index.env[x.env] || {}).name || x.env);
+        var late = Calc.daysBetween(x.date, t0) > 3;
+        lateList.appendChild(line(name, money(x.amount), (late ? "Late, expected " : "Expected ") + Calc.dayLabel(x.date), "warn"));
+      });
+      main.appendChild(card("Expected, not confirmed", lateList, "../budget/"));
+    }
+
+    /* what he skipped this cycle: said, so it is not taken for paid */
+    var rows = S.budget.tables.payments || {};
+    var skipped = Calc.skippedList(Object.keys(rows).map(function (k) { return rows[k]; }), M);
+    if (skipped.length) {
+      var skipList = h("div", { class: "lines" });
+      skipped.forEach(function (p) { skipList.appendChild(line(p.note || (model.index.env[p.env] || {}).name || p.env, money(p.amount), "Skipped")); });
+      main.appendChild(card("Skipped this month", skipList, "../budget/"));
+    }
+
+    /* room never fills a cash minus: the allowance says it */
+    daily.forEach(function (e) {
+      var v = mo && mo.env[e.id] && mo.env[e.id].visa;
+      if (v && v.cash < -0.005) main.appendChild(card(e.name, [h("p", { class: "card-text neg" }, "In account " + money(v.cash) + ". Room cannot fill it.")], "../budget/#/env/" + e.id));
+    });
+
     /* bills due in the next 7 days, not paid yet */
     var horizon = addDays(t0, 7);
     var due = [];
@@ -122,7 +150,7 @@
           var pe = Calc.findEnv(model.index, p.env);
           return pe && pe.id === e.id && Calc.monthOf(Calc.dateOf(p)) === m;
         });
-        if (!paid) due.push({ name: e.name, date: date, amount: b[e.id], payday: e.on_payday === "yes" });
+        if (!paid && !skipped.some(function (p) { return p.id === Calc.billId(m, e.id); })) due.push({ name: e.name, date: date, amount: b[e.id], payday: e.on_payday === "yes" });
       });
     });
     due.sort(function (a, b) { return a.date < b.date ? -1 : 1; });

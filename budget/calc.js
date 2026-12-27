@@ -126,6 +126,8 @@
     return s < r.start ? r.start : s > r.end ? r.end : s;
   }
 
+  var FULL_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
   /** "2026-11" -> "November 2026" style label, short: "Nov 2026" */
@@ -307,6 +309,153 @@
     return r2(r.all === "yes" ? b : Math.min(b, Math.max(0, num(r.amount))));
   }
 
+  /* ---- the room: next payday's money, spendable now on the card only ---- */
+
+  /* what was given from the room to one envelope in a cycle (table advances) */
+  function advanceOf(data, month, envId) {
+    return Math.max(0, (data.advances || []).reduce(function (s, a) {
+      return !a.del && a.env === envId && a.month === month ? r2(s + num(a.amount)) : s;
+    }, 0));
+  }
+
+  /*
+   * The room of a cycle. typed: what he typed (null: not set, never 0). given:
+   * handed to envelopes. outside: card charges marked "Not from an envelope".
+   * left: what can still be given (below zero: the charges outgrew the room).
+   * spent and paid: the parts of given and outside the next payday pays.
+   */
+  function room(data, built, month) {
+    var ix = built.index;
+    var said = ix.settings["room_" + month];
+    var typed = said === undefined || said === null || said === "" ? null : num(said);
+    var mo = built.byMonth[month];
+    var given = 0;
+    var spent = 0;
+    var unused = 0;
+    var outside = 0;
+    if (built.card && month >= VISA_FROM) {
+      ix.envs.forEach(function (e) {
+        if (!shareable(e)) return;
+        given = r2(given + advanceOf(data, month, e.id));
+        var v = mo && mo.env[e.id] && mo.env[e.id].visa;
+        if (!v) return;
+        spent = r2(spent + v.advUsed);
+        unused = r2(unused + v.adv - v.advUsed);
+      });
+      (data.payments || []).forEach(function (p) {
+        if (p.vis === "no" && monthOf(dateOf(p)) === month && cardCharge(ix, built.card, p)) outside = r2(outside + num(p.amount));
+      });
+      outside = Math.max(0, outside);
+    }
+    var paid = typed === null ? 0 : Math.max(0, r2(Math.min(outside, typed - given)));
+    return { typed: typed, given: given, outside: outside, left: typed === null ? null : r2(typed - given - outside), spent: spent, unused: unused, paid: paid, due: r2(spent + paid) };
+  }
+
+  /*
+   * Gives room to an envelope (add above 0) or takes it back (below 0).
+   * { amount: the envelope's new total } or { error: why not }.
+   */
+  function advanceCheck(data, built, month, envId, add) {
+    var ix = built.index;
+    var mo = built.byMonth[month];
+    var row = (data.months || []).filter(function (m) { return m.id === month; })[0];
+    function said(n) { return money(Math.max(0, n)); }
+    if (!row || row.status !== "open") return { error: monthLabel(month) + (row && row.status === "closed" ? " is closed." : " is not open yet.") };
+    if (!built.card || !visaOn(data, month) || !shareable(ix.env[envId])) return { error: "This envelope cannot spend on the Visa." };
+    if (!(add > 0.004 || add < -0.004)) return { error: "Type an amount above 0." };
+    var had = advanceOf(data, month, envId);
+    var next = r2(had + add);
+    var r = room(data, built, month);
+    if (add > 0) {
+      if (r.typed === null) return { error: "Room is not set. Type it on the Visa screen first." };
+      if (add > r.left + 0.004) return { error: "Only " + said(r.left) + " of room is left." };
+      var free = r2(built.card.limit - visaOwed(built, month));
+      if (add + r.unused > free + 0.004) return { error: "The card has only " + said(free) + " of credit free" + (r.unused > 0.004 ? ", and " + said(r.unused) + " of room is already waiting to be spent." : ".") };
+    } else {
+      var v = mo && mo.env[envId] && mo.env[envId].visa;
+      var used = v ? v.advUsed : 0;
+      if (next < -0.004) return { error: "Only " + said(had) + " was given." };
+      if (next < used - 0.004) return { error: said(used) + " of it is already spent. It cannot go below that." };
+    }
+    return { amount: Math.max(0, next) };
+  }
+
+  /* room that was used and has not been paid to the card yet: every earlier cycle's, until it is paid */
+  function roomOwing(data, built, month) {
+    var card = built.card;
+    if (!card || month <= VISA_FROM) return 0;
+    var owing = 0;
+    for (var m = VISA_FROM; m <= month; m = addMonths(m, 1)) {
+      var paid = (data.moves || []).reduce(function (s, x) {
+        return !x.del && x.vshare === "room" && x.to_env === card.env && monthOf(dateOf(x)) === m ? r2(s + num(x.amount)) : s;
+      }, 0);
+      owing = Math.max(0, r2(owing - paid));
+      if (m < month) owing = r2(owing + room(data, built, m).due);
+    }
+    return owing;
+  }
+
+  /* this cycle's rent not yet sent to the card by hand */
+  function rentUnsent(data, built, month, rentEnv) {
+    var b = (data.budgets || []).filter(function (x) { return x.month === month && x.env === rentEnv && !x.del; })[0];
+    var sent = (data.moves || []).reduce(function (s, m) {
+      return !m.del && m.from_env === rentEnv && m.to_env === built.card.env && String(m.id).indexOf("vp") !== 0 && monthOf(dateOf(m)) === month ? r2(s + num(m.amount)) : s;
+    }, 0);
+    return Math.max(0, r2((b ? num(b.amount) : 0) - sent));
+  }
+
+  /* where the room is paid from: the rent share first, the rest from Remaining. Never an envelope's new share */
+  function roomSources(data, built, month, amount, rentEnv) {
+    var ix = built.index;
+    var out = [];
+    var fromRent = ix.env[rentEnv] ? r2(Math.min(amount, rentUnsent(data, built, month, rentEnv))) : 0;
+    if (fromRent >= 0.005) out.push({ env: rentEnv, acct: homeOf(ix, rentEnv), amount: fromRent });
+    var rest = r2(amount - fromRent);
+    if (rest >= 0.005) out.push({ env: ix.remaining, acct: homeOf(ix, ix.remaining), amount: rest });
+    return out;
+  }
+
+  /*
+   * The same, once money has moved: what Rent still has, then Remaining, from
+   * accounts that hold something. short: what neither holds, which would take
+   * the account or the envelope below zero.
+   */
+  function roomLeftSources(data, built, month, amount, rentEnv) {
+    var ix = built.index;
+    var mo = built.byMonth[month];
+    var out = [];
+    var taken = {};
+    var need = amount;
+    function take(env, upTo) {
+      var want = Math.min(need, Math.max(0, upTo));
+      var home = homeOf(ix, env);
+      var ids = ix.accts.map(function (a) { return a.id; }).filter(function (id) { return id !== home && (!built.card || id !== built.card.acct); });
+      ids.sort(function (a, b) { return (mo.held[env + "|" + b] || 0) - (mo.held[env + "|" + a] || 0); });
+      (home ? [home] : []).concat(ids).forEach(function (id) {
+        var there = Math.max(0, r2((mo.acct[id] ? mo.acct[id].left : 0) - (taken[id] || 0)));
+        /* another account only for what this envelope keeps there */
+        if (id !== home) there = Math.min(there, Math.max(0, mo.held[env + "|" + id] || 0));
+        var t = r2(Math.min(want, there));
+        if (t < 0.005) return;
+        taken[id] = r2((taken[id] || 0) + t);
+        want = r2(want - t);
+        need = r2(need - t);
+        out.push({ env: env, acct: id, amount: t });
+      });
+    }
+    var rent = ix.env[rentEnv] && mo.env[rentEnv];
+    if (rent) take(rentEnv, Math.min(leftOf(rent), rentUnsent(data, built, month, rentEnv)));
+    var rem = mo.env[ix.remaining];
+    if (rem) take(ix.remaining, leftOf(rem));
+    var short = r2(need);
+    if (short >= 0.005) {
+      var x = out.filter(function (y) { return y.env === ix.remaining && y.acct === homeOf(ix, ix.remaining); })[0];
+      if (x) x.amount = r2(x.amount + short);
+      else out.push({ env: ix.remaining, acct: homeOf(ix, ix.remaining), amount: short });
+    }
+    return { from: out, short: Math.max(0, short) };
+  }
+
   /* "no", "envId", or "envId:12.50|other:3": which envelopes a charge is for, and how much each */
   function visParts(vis, total) {
     var left = Math.abs(total);
@@ -344,7 +493,7 @@
    * month (or the latest dated row, if later).
    *
    * data: { envelopes, accounts, splits, months, budgets, payments, moves,
-   *         reserves, reserve_moves, settings }   (rows as the hub gives them)
+   *         reserves, reserve_moves, settings, vshares, advances }   (rows as the hub gives them)
    * today: "YYYY-MM-DD"
    */
   function build(data, today) {
@@ -577,16 +726,20 @@
           }
           /* reserved last month and not moved: a kept bill was never on a list, so it does not count */
           var unsent = Math.max(0, r2((visaHeld[e.id] || 0) - (visaKept[e.id] || 0)));
-          var left = r2(carry + share - used);
+          /* room given from next payday's money: card only, the share is used first */
+          var adv = advanceOf(data, month, e.id);
+          var left = r2(carry + share + adv - used);
           /* a bill paid by card beyond its share: its own account money stays for the card, listed next payday */
           var kept = 0;
           if (e.kind === "bill" && left < 0) kept = r2(Math.max(0, Math.min(-left, o.left - Math.max(0, held))));
           left = r2(left + kept);
-          visaLeft[e.id] = left;
+          /* what is left of the advance expires with the cycle: it is never carried */
+          var spare = r2(Math.max(0, Math.min(adv, left)));
+          visaLeft[e.id] = r2(left - spare);
           visaHeld[e.id] = r2(held + kept);
           visaKept[e.id] = kept;
-          if (!share && !carry && !used && !moved && !held) return;
-          o.visa = { share: share, carry: carry, charged: used, moved: moved, unsent: unsent, left: left, held: Math.max(0, held), kept: kept, early: Math.max(0, -held), cash: r2(o.left - Math.max(0, held) - kept) };
+          if (!share && !adv && !carry && !used && !moved && !held) return;
+          o.visa = { adv: adv, advUsed: r2(adv - spare), share: share, carry: carry, charged: used, moved: moved, unsent: unsent, left: left, held: Math.max(0, held), kept: kept, early: Math.max(0, -held), cash: r2(o.left - Math.max(0, held) - kept) };
           o.total = r2(o.left - held - kept + left);
         });
       }
@@ -626,9 +779,11 @@
       };
       /* used by the payday plan only, so not part of the month's figures */
       Object.defineProperty(byMonth[month], "holds", { value: heldBefore });
+      /* where each envelope's money is at the end of it, for the transfers Tidy up names */
+      Object.defineProperty(byMonth[month], "held", { value: Object.assign({}, holds) });
     });
 
-    return {
+    var built = {
       start: start,
       today: today,
       current: monthOf(today),
@@ -641,6 +796,9 @@
       unsorted: unsorted,
       reserves: reserveBalances(data),
     };
+    /* December and earlier are left as they were */
+    built.cardLine = visaOn(data, built.current) ? cardLine(data, built, built.current) : 0;
+    return built;
   }
 
   function reserveBalances(data) {
@@ -755,13 +913,292 @@
     return { monthly: r2(monthly), yearly: r2(yearly), perMonth: r2(monthly + yearly / 12) };
   }
 
-  function duePosts(data, today, existing) {
+  /*
+   * From the first cycle of 2027, some charges are only expected on their
+   * day: they count as paid after a bank message or a tap. The rest still
+   * post by themselves. Set per envelope (posts: "self" or "bank"); without
+   * a setting a bill taken on payday posts itself and everything else waits.
+   */
+  var CONFIRM_FROM = "2027-01";
+
+  function postsItself(env) {
+    if (env.posts === "self") return true;
+    if (env.posts === "bank") return false;
+    return env.kind === "bill" && env.on_payday === "yes";
+  }
+
+  function waitsForProof(month, env) {
+    return month >= CONFIRM_FROM && !postsItself(env);
+  }
+
+  /*
+   * Is this bill or subscription dealt with? A live row is; so is one he
+   * skipped. A deleted one: for a bill that posts by itself he said no to it
+   * for good; for one that waits for proof the app logged it too early, so it
+   * is expected again. A tap that was undone leaves no trace.
+   */
+  function seen(row, waits) {
+    if (!row) return false;
+    if (!row.del || row.skipped === "yes") return true;
+    if (waits) return false;
+    return row.undone !== "yes" && !/^undo/.test(String(row.del));
+  }
+
+  /* this cycle's skipped bills and subscriptions. rows: every stored payment, deleted ones included */
+  function skippedList(rows, month) {
+    return (rows || []).filter(function (p) {
+      return p.del && p.skipped === "yes" && /^(bill|sub)-/.test(p.id) && (p.skipin ? p.skipin === month : String(p.id).indexOf("-" + month + "-") > 0);
+    });
+  }
+
+  /*
+   * IS THIS MONEY I ALREADY HAVE? One rule (isSameMoney), used by every path.
+   * Settlers: bank message, typed entry, tapped Paid, transfer half, payday tick,
+   * fuel entry, planned instalment. Each can only settle money of its own direction:
+   * money out never matches money in, so a refund never settles a payment.
+   * A row one message has settled is never settled by another.
+   * Evidence, by what the row is:
+   *  bill or subscription: the biller, shop or remembered number names it (a bill
+   *    invoice at any amount; a subscription near its price, from its account).
+   *    Without the name, a close amount within 10 days is only ever asked.
+   *  typed entry or trip: same amount, its account, within 2 days (trip 1).
+   *  fill-up: same amount within 2 days at a fuel shop; up to 5 and 3 days, asked.
+   *  move or tick: same accounts and amount (or plus the shown fee) within 3 days.
+   *  what he records by hand after it is already in the books: asked.
+   *  two messages of one transfer: sameTransfer. Instalment: its envelope, close amount.
+   * An earlier cycle's open bill comes before this cycle's bill of the same biller.
+   * A closed month is never written to.
+   * Not enough evidence: log it as its own payment, or ask. Never swallow, never double.
+   */
+  var FUEL_GAP = 5;
+
+  /*
+   * n: the new money { how: bill|transfer|shop|typed|tap|car|move, out, amount,
+   * acct, date, fee, env and sub it names, station }.
+   * r: a row it may be (see moneyRows). Answers "yes", "ask" or "no".
+   */
+  function isSameMoney(n, r) {
+    if (r.held || !!n.out !== !!r.out) return "no";
+    var gap = Math.abs(r2(n.amount - r.amount));
+    var exact = gap < 0.005;
+    var days = n.date && r.date ? Math.abs(daysBetween(r.date, n.date)) : 0;
+    var close = closeAmount(n.amount, r.amount);
+    if (r.type === "move") return days > 3 ? "no" : exactMoney(n.amount, r.amount, n.fee) ? "yes" : gap <= BANK_FEE ? "ask" : "no";
+    if (r.type === "plan") return close ? "yes" : "no";
+    var sameAcct = !n.acct || !r.acct || n.acct === r.acct;
+    if (n.how === "typed" || n.how === "tap") {
+      if (r.bill && n.env && r.env !== n.env) return "no";
+      return (r.bill || n.how === "tap" ? close : exact) && days <= 3 && (sameAcct || r.holds) ? "ask" : "no";
+    }
+    if (n.how === "car" || r.type === "fill") {
+      var sure = exact && days <= (n.how === "car" ? 1 : 2);
+      if (!(n.station || r.station)) return sure ? "ask" : "no";
+      return sure ? "yes" : gap <= FUEL_GAP && days <= 3 ? "ask" : "no";
+    }
+    if (!r.bill) {
+      if (!exact || days > (r.type === "trip" ? 1 : 2)) return "no";
+      /* typed as paid by the Visa, and the bank names an account: never taken without asking */
+      if (r.onCard && n.acct && n.acct !== r.acct) return "ask";
+      if (!((n.acct && n.acct === r.acct) || r.holds || r.anyAcct)) return "no";
+      return n.how === "shop" ? "yes" : "ask";
+    }
+    var named = r.sub ? n.sub === r.sub : !!n.env && n.env === r.env;
+    if ((n.env || n.sub) && !named) return "no";
+    /* another cycle's row that is already recorded is only this money near its own date */
+    if (r.type !== "due" && days > 10 && r.month !== monthOf(n.date)) return "no";
+    if (named) {
+      if (r.sub) return gap <= Math.max(1, r.amount * 0.05) && sameAcct ? "yes" : "ask";
+      if (n.how === "bill") return r.type === "typed" && !close ? "ask" : "yes";
+      return close ? "yes" : r.type === "due" ? "no" : "ask";
+    }
+    if (!close) return "no";
+    if (r.type === "due") return sameAcct && (days <= 10 || r.date < n.date) ? "ask" : "no";
+    if (days > 10) return "no";
+    return sameAcct || (n.how !== "shop" && r.type !== "self") ? "ask" : "no";
+  }
+
+  /*
+   * The row this money is, and the one to ask about. Earlier cycle first, what is
+   * recorded before what is only expected, then the nearest amount.
+   * { yes: row or null, ask: [rows] }
+   */
+  function pickSame(n, rows) {
+    function order(a, b) {
+      return (a.month < b.month ? -1 : a.month > b.month ? 1 : 0) || (a.type === "due") - (b.type === "due") || Math.abs(a.amount - n.amount) - Math.abs(b.amount - n.amount);
+    }
+    var yes = [];
+    var ask = [];
+    rows.forEach(function (r) {
+      var v = isSameMoney(n, r);
+      if (v === "yes") yes.push(r);
+      else if (v === "ask") ask.push(r);
+    });
+    yes.sort(order);
+    ask.sort(function (a, b) { return (a.type === "due") - (b.type === "due") || order(a, b); });
+    var first = yes[0] || null;
+    /* typed, and said not to be the bill: before this money is taken as the bill, is it that entry? */
+    if (first && first.type === "due" && !first.sub) {
+      var said = yes.concat(ask).filter(function (r) { return r.type === "typed" && r.env === first.env && r.x && r.x.notbill === "yes"; })[0];
+      if (said) return { yes: null, ask: [said].concat(ask.filter(function (r) { return r !== said; })) };
+    }
+    /* an older bill still open, but this cycle's was recorded days ago: which one is it? */
+    if (first && first.type === "due") {
+      var later = yes.filter(function (r) { return r.type !== "due" && r.month > first.month && Math.abs(daysBetween(r.date, n.date)) <= 3; })[0];
+      /* something typed in its envelope that does not add up: is that the bill? */
+      var typed = ask.filter(function (r) { return r.type === "typed" && r.bill && r.env === first.env && !first.sub; })[0];
+      if (later || typed) return { yes: null, ask: [later || typed].concat(ask) };
+    }
+    return { yes: first, ask: ask };
+  }
+
+  /*
+   * Every row new money could be: what is in the books and was not logged by a
+   * bank message, and every bill or subscription still expected.
+   * o: { payments, envs, expected, linked, not (ids he said are something else),
+   *      card, visaOn(month), acct (of the new money), logged (also the rows
+   *      messages logged, for what he records by hand) }
+   */
+  function moneyRows(o) {
+    var envs = {};
+    (o.envs || []).forEach(function (e) { envs[e.id] = e; });
+    var linked = o.linked || {};
+    var skip = o.not || {};
+    var due = o.expected || [];
+    var live = {};
+    var claimed = {};
+    (o.payments || []).forEach(function (p) {
+      if (p.del) return;
+      live[p.id] = true;
+      if (p.bill) claimed[p.bill] = true;
+    });
+    var out = [];
+    due.forEach(function (x) {
+      if (live[x.id] || claimed[x.id] || linked[x.id] || skip[x.id]) return;
+      out.push({ id: x.id, type: "due", amount: num(x.amount), out: true, acct: x.acct || "", date: x.date, month: x.month, env: x.env, sub: x.sub || "", bill: true, item: x });
+    });
+    (o.payments || []).forEach(function (p) {
+      var amt = num(p.amount);
+      if (p.del || skip[p.id] || p.kind === "opening" || p.kind === "adjust" || /^fee-/.test(p.id) || !amt) return;
+      var date = dateOf(p);
+      var r = { id: p.id, amount: Math.abs(amt), out: amt > 0, acct: p.acct || "", date: date, month: monthOf(date), env: p.env, sub: "", bill: false, held: !!linked[p.id], x: p };
+      var id = /^(bill|sub)-(\d{4}-\d{2})-(.+)$/.exec(p.bill || p.id);
+      if (id) {
+        r.bill = true;
+        r.month = id[2];
+        if (id[1] === "sub") {
+          r.sub = p.sub || id[3];
+        } else r.env = id[3];
+      }
+      if (p.source === "sms") {
+        if (!o.logged) return;
+        r.type = "sms";
+      } else if (p.source === "car") r.type = "fill";
+      else if (p.source === "household") r.type = "trip";
+      else if (p.source === "app" || p.source === "plan") r.type = "typed";
+      else r.type = p.confirmed === "yes" ? "tap" : "self";
+      var vis = visParts(p.vis, amt).map(function (y) { return y.env; });
+      if (r.type === "typed" && !id && p.notbill !== "yes" && amt > 0) {
+        var b = [p.env].concat(vis).filter(function (k) { return envs[k] && envs[k].kind === "bill"; })[0];
+        if (b) {
+          r.bill = true;
+          r.env = b;
+          /* an older bill of this envelope is still open: the entry belongs to it first */
+          var open = due.filter(function (x) { return !x.sub && x.env === b && x.month < r.month && !live[x.id] && !claimed[x.id]; })[0];
+          if (open) {
+            r.claims = open;
+            r.month = open.month;
+          }
+        }
+      }
+      r.holds = !!o.acct && [p.env].concat(vis).some(function (k) { return envs[k] && envs[k].home_acct === o.acct; });
+      out.push(r);
+    });
+    return out;
+  }
+
+  /*
+   * What he typed by hand that may be this open bill: asked, "is this the bill?".
+   * A later cycle's entry goes to the oldest open bill first.
+   */
+  function typedFor(data, envId, month, used, open) {
     var ix = index(data);
+    var card = visaCard(ix);
+    /* an older bill of this envelope is asked about first */
+    if ((open || []).some(function (x) { return !x.sub && x.env === envId && x.month < month; })) return [];
+    var x = (open || []).filter(function (y) { return y.id === billId(month, envId); })[0];
+    var n = { how: "bill", env: envId, out: true, amount: x ? num(x.amount) : 0, date: x ? x.date : range(month).end };
+    var rows = moneyRows({ payments: data.payments, envs: ix.envs, linked: used });
+    return rows.filter(function (r) {
+      if (r.type !== "typed" || r.x.bill || r.x.label === "Bill" || r.x.kind === "bill" || r.month < month) return false;
+      if (r.env !== envId || !r.bill) return false;
+      if (!(card && visaOn(data, monthOf(r.date))) && !(findEnv(ix, r.x.env) || {}).id) return false;
+      return isSameMoney(n, Object.assign({}, r, { month: month })) !== "no";
+    }).map(function (r) { return r.x; });
+  }
+
+  /*
+   * A closed month's bill paid now: its money went to Remaining when the
+   * month closed, so it comes back to the envelope with the payment.
+   */
+  function lateMove(data, item, pay) {
+    var ix = index(data);
+    var e = ix.env[item.env];
+    var from = monthOf(item.date);
+    if (!e || e.kind !== "bill" || !ix.remaining || monthOf(pay.date) <= from) return null;
+    if (!(data.months || []).some(function (m) { return m.id === from && m.status === "closed"; })) return null;
+    var acct = pay.acct || homeOf(ix, e.id) || "";
+    return { id: ("late-" + pay.id).slice(0, 64), date: pay.date, from_env: ix.remaining, from_acct: acct, to_env: e.id, to_acct: acct, amount: r2(Math.min(num(pay.amount), num(item.amount))), note: "Late bill", del: "" };
+  }
+
+  /* the date a payment of this expected bill is written with: a closed month is never written to */
+  function settleDate(data, item, date) {
+    var own = monthOf(item.date);
+    if (monthOf(date) === own) return date;
+    var closed = (data.months || []).some(function (m) { return m.id === own && m.status === "closed"; });
+    return closed ? date : item.date;
+  }
+
+  function duePosts(data, today, existing) {
+    return dueList(data, today, existing).filter(function (p) { return !p.expected; });
+  }
+
+  /* due by today and still without a bank message or a tap, oldest first */
+  function expectedList(data, today, existing) {
+    return dueList(data, today, existing)
+      .filter(function (p) { return p.expected; })
+      .map(function (p) {
+        var x = Object.assign({ month: monthOf(p.date) }, p);
+        /* carried on from an earlier cycle: named with its month */
+        if (x.month < monthOf(today)) x.of = FULL_MONTHS[Number(x.month.slice(5)) - 1];
+        return x;
+      })
+      .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+  }
+
+  function dueList(data, today, existing) {
+    var ix = index(data);
+    existing = existing || function (id) { return (data.payments || []).filter(function (p) { return p.id === id; })[0] || null; };
+    function add(p, month, env) {
+      if (waitsForProof(month, env)) p.expected = true;
+      out.push(p);
+    }
     var start = ix.settings.start_month || "";
     var out = [];
     var subs = subsByEnv(data);
     var card = visaCard(ix);
-    (data.months || []).forEach(function (mrow) {
+    /* payments he said belong to a named bill ("yes, that was January's") */
+    var claimed = {};
+    (data.payments || []).forEach(function (p) { if (!p.del && p.bill) claimed[p.bill] = true; });
+    /* envelopes with an older bill still open: a later entry by hand is asked about first */
+    var open = {};
+    /* another cycle's bill or subscription, paid late, never counts for this one */
+    function others(p, id, month) {
+      if (month < CONFIRM_FROM) return false;
+      if (p.bill) return p.bill !== id;
+      var m = /^(bill|sub)-(\d{4}-\d{2})-/.exec(p.id);
+      return !!m && m[2] !== month;
+    }
+    (data.months || []).slice().sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; }).forEach(function (mrow) {
       /* closed months too: a bill that fell due before the month was closed still happened */
       if (mrow.status !== "open" && mrow.status !== "closed") return;
       if (mrow.id < start) return;
@@ -779,18 +1216,18 @@
         /* an envelope with a subscriptions list posts each one on its own day, not the whole envelope */
         if (subs[e.id]) {
           /* a month already paid in one payment (before the list existed) is left as it is */
-          if (existing(billId(month, e.id))) return;
+          if (seen(existing(billId(month, e.id)), waitsForProof(month, e))) return;
           /* a charge he sorted or typed before the subscription posted stands for it: one charge, one subscription */
           var stands = {};
           if (month >= VISA_FROM) {
             (data.payments || []).forEach(function (p) {
-              if (p.del || (p.source !== "sms" && p.source !== "app") || monthOf(dateOf(p)) !== month) return;
+              if (p.del || (p.source !== "sms" && p.source !== "app") || monthOf(dateOf(p)) !== month || others(p, "", month)) return;
               var pe = findEnv(ix, p.env);
               if (!(pe && pe.id === e.id) && !visParts(p.vis, num(p.amount)).some(function (x) { return x.env === e.id; })) return;
               var said = (String(p.note || "") + " " + String(p.label || "")).toLowerCase();
               var best = subs[e.id]
                 .filter(function (s) {
-                  if (stands[s.id] || existing(subId(month, s.id))) return false;
+                  if (stands[s.id] || seen(existing(subId(month, s.id)), waitsForProof(month, e))) return false;
                   return Math.abs(num(p.amount) - num(s.amount)) < 0.01 || [s.merchant, s.name].some(function (w) { return w && said.indexOf(String(w).toLowerCase()) >= 0; });
                 })
                 .sort(function (a, b) { return Math.abs(num(a.amount) - num(p.amount)) - Math.abs(num(b.amount) - num(p.amount)); })[0];
@@ -804,8 +1241,8 @@
             var sd = subDate(month, sub);
             if (!sd || sd > today) return;
             var sid = subId(month, sub.id);
-            if (existing(sid)) return;
-            out.push({ id: sid, date: sd, env: e.id, acct: own || postAcct(e.id, subsMonthly(subs[e.id]).monthly), amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id });
+            if (seen(existing(sid), waitsForProof(month, e)) || claimed[sid]) return;
+            add({ id: sid, date: sd, env: e.id, acct: own || postAcct(e.id, subsMonthly(subs[e.id]).monthly), amount: num(sub.amount), label: "Subscription", note: sub.name || "", kind: "spend", source: "auto", sub: sub.id }, month, e);
           });
           return;
         }
@@ -815,18 +1252,26 @@
         var date = billDate(month, e);
         if (!date || date > today) return;
         var id = billId(month, e.id);
-        if (existing(id)) return;
+        var waits = waitsForProof(month, e);
+        if (seen(existing(id), waits) || claimed[id]) return;
         /* only a payment that is this bill counts: labelled Bill, kind bill, or within 1 of the budget */
         var paid = (data.payments || []).some(function (p) {
           if (p.del || p.kind === "opening") return false;
+          /* another month's bill, paid late, is not this one; nor is one he said was something else */
+          if (others(p, id, month) || (waits && p.notbill === "yes" && p.kind !== "bill" && p.label !== "Bill")) return false;
+          if (waits && open[e.id] && (p.source === "app" || p.source === "plan") && p.label !== "Bill" && p.kind !== "bill") return false;
           /* a card charge sorted to this bill is the bill */
           if (card && visaOn(data, month) && monthOf(dateOf(p)) === month && visParts(p.vis, num(p.amount)).some(function (x) { return x.env === e.id; })) return true;
           var pe = findEnv(ix, p.env);
           if (!pe || pe.id !== e.id || monthOf(dateOf(p)) !== month) return false;
-          return p.label === "Bill" || p.kind === "bill" || Math.abs(num(p.amount) - amount) <= 1;
+          if (p.label === "Bill" || p.kind === "bill") return true;
+          /* an expected bill: a bank charge is it at any amount; one typed by hand only when close, else he is asked */
+          if (!waits) return Math.abs(num(p.amount) - amount) <= 1;
+          return p.source === "sms" ? num(p.amount) > 0 : closeAmount(p.amount, amount);
         });
         if (paid) return;
-        out.push({ id: id, date: date, env: e.id, acct: postAcct(e.id, amount), amount: amount, label: "Bill", note: "", kind: "bill", source: "auto" });
+        if (waits) open[e.id] = true;
+        add({ id: id, date: date, env: e.id, acct: postAcct(e.id, amount), amount: amount, label: "Bill", note: "", kind: "bill", source: "auto" }, month, e);
       });
     });
     return out;
@@ -1107,10 +1552,12 @@
     var ix = built.index;
     var out = [];
     if (!mo) return out;
+    var visa = visaCard(ix);
     ix.accts.forEach(function (a) {
-      if (a.type !== "credit" || a.active === "no") return;
-      var limit = num(a.limit);
-      var day = num(a.statement_day) || num(ix.settings.card_statement_day) || 24;
+      var isVisa = !!visa && a.id === visa.acct;
+      if ((a.type !== "credit" && !isVisa) || a.active === "no") return;
+      var limit = isVisa ? visa.limit : num(a.limit);
+      var day = isVisa ? visa.day : num(a.statement_day) || num(ix.settings.card_statement_day) || 24;
       var envs = ix.envs.filter(function (e) {
         return e.home_acct === a.id && e.kind === "fund";
       });
@@ -1120,11 +1567,14 @@
       var ao = mo.acct[a.id] || { left: 0 };
       var owedEnv = envs.length ? limit - envLeft : 0;
       var owedAcct = limit - ao.left;
-      var owedNow = Math.max(0, r2(Math.max(owedEnv, owedAcct)));
+      var raw = r2(Math.max(owedEnv, owedAcct));
+      var booked = Math.max(0, raw);
+      var owedNow = Math.max(0, r2(raw + (isVisa && month === built.current ? built.cardLine || 0 : 0)));
       var cut = lastCut(today, day);
       var byDay = (built.spentBy && built.spentBy.acct[a.id]) || {};
       var after = Math.max(0, r2(daySum(byDay, addDay(cut, 1), null)));
-      var open = Math.min(owedNow, after);
+      /* the unsent line is no statement left unpaid */
+      var open = Math.max(0, r2(Math.min(booked, after) + owedNow - booked));
       out.push({
         acct: a.id,
         name: a.name,
@@ -1134,6 +1584,8 @@
         nextCut: nextCut(today, day),
         env: envs.map(function (e) { return e.id; }),
         available: r2(limit - owedNow),
+        /* by the books, the card's own line taken as sent: what the bank check starts from */
+        book: r2(limit - booked),
         owedNow: owedNow,
         open: r2(open),
         closed: r2(owedNow - open),
@@ -1158,70 +1610,288 @@
     return y + "-" + pad(m) + "-" + pad(Math.min(Number(day), last));
   }
 
-  /**
-   * "Next month starts at -X": what you will already owe when the next month
-   * opens. The realistic figure is the overspend at the daily cap plus what
-   * lands on the card statement; the pace figure uses today's daily pace.
-   * data (optional) adds one-off purchases marked "on card" that fall due
-   * before the month ends, and next month's variable total.
+  /* ---------------------------------------------------------------- */
+  /*  what is short                                                    */
+  /* ---------------------------------------------------------------- */
+
+  /*
+   * Bills, subscriptions and dated planned items of this cycle that have not
+   * been paid yet: env -> [{ name, date, amount, side: "card" | "cash" }].
+   * existing is the one duePosts takes: a deleted post stays deleted.
    */
-  function nextMonthStart(built, month, today, data) {
-    var fc = forecast(built, month, today);
-    var cards = cardOwed(built, month, today);
-    var r = range(month);
-    var card = 0;
-    var cardClosed = 0;
-    cards.forEach(function (c) {
-      card += c.open;
-      cardClosed += c.closed;
+  /* a bank amount against a planned or billed one: a riyal either way, or 1% on larger ones, never more than 5 */
+  function closeAmount(said, expected) {
+    return Math.abs(num(said) - num(expected)) <= Math.max(1, Math.min(5, num(expected) * 0.01)) + 0.004;
+  }
+
+  /*
+   * Planned items already paid though not marked bought: id -> { card }.
+   * A payment counts from the item's own cycle up to the month asked about,
+   * and each payment stands for one item only.
+   */
+  function paidItems(data, ix, card, month) {
+    var tied = {};
+    (data.purchases || []).forEach(function (x) { if (!x.del && x.ref) tied[x.ref] = true; });
+    var parts = [];
+    (data.payments || []).forEach(function (p) {
+      var pm = monthOf(dateOf(p));
+      if (p.del || p.kind === "opening" || p.kind === "adjust" || p.source === "auto" || tied[p.id] || pm > month) return;
+      var cc = card && visaOn(data, pm) ? cardCharge(ix, card, p) : null;
+      if (cc) cc.parts.forEach(function (x) { parts.push({ env: x.env, amount: x.amount, month: pm, card: true }); });
+      else {
+        var e = findEnv(ix, p.env);
+        if (e) parts.push({ env: e.id, amount: num(p.amount), month: pm, card: false });
+      }
     });
-    var mo = built.byMonth[month];
-    if (mo && card > 0) {
-      var sorted = 0;
-      Object.keys(mo.env).forEach(function (id) {
-        if (mo.env[id].visa) sorted += mo.env[id].visa.charged;
+    var end = range(month).end;
+    var out = {};
+    (data.purchases || []).filter(function (it) {
+      return !it.del && it.by && it.by <= end && itemType(it) !== "inflow" && num(it.price) > 0 && !(it.status === "bought" && it.ref);
+    }).sort(function (a, b) {
+      /* one marked bought by hand takes its payment first, so it cannot stand for another */
+      var bought = (b.status === "bought") - (a.status === "bought");
+      return bought || (a.by < b.by ? -1 : a.by > b.by ? 1 : 0);
+    }).forEach(function (it) {
+      var own = monthOf(it.by);
+      var price = num(it.price);
+      var best = null;
+      parts.forEach(function (x) {
+        if (x.env !== it.env || x.month < own || isSameMoney({ out: true, amount: price }, { type: "plan", out: x.amount > 0, amount: x.amount, held: x.used }) !== "yes") return;
+        if (!best || x.month < best.month || (x.month === best.month && Math.abs(x.amount - price) < Math.abs(best.amount - price))) best = x;
       });
-      card = Math.max(0, r2(card - sorted));
-    }
-    var planned = 0;
-    var plannedItems = [];
-    ((data && data.purchases) || []).forEach(function (p) {
-      if (p.del || p.status === "bought" || p.on_card !== "yes") return;
-      if (itemType(p) !== "oneoff") return;
-      if (p.by && p.by > r.end) return;
-      planned += num(p.price);
-      plannedItems.push(p);
+      if (!best) return;
+      best.used = true;
+      if (it.status !== "bought") out[it.id] = { card: best.card };
     });
-    card = r2(card + planned);
-    var atCap = r2(fc.overflowCap - card - cardClosed);
-    var atPace = r2(fc.overflowPace - card - cardClosed);
+    return out;
+  }
+
+  function datedCharges(data, built, month, existing) {
+    var ix = built.index;
+    var card = built.card;
+    var r = range(month);
+    var out = {};
+    function add(env, x) {
+      (out[env] = out[env] || []).push(x);
+    }
+    var find = existing || function (id) {
+      return (data.payments || []).filter(function (p) { return p.id === id; })[0] || null;
+    };
+    dueList(data, r.end, find).forEach(function (p) {
+      var at = monthOf(p.date);
+      if (at !== month && !(p.expected && at < month)) return;
+      /* expected from an earlier cycle: its bill money rolled into Remaining, so it is still due from there */
+      var name = p.note || (ix.env[p.env] || {}).name || p.env;
+      /* a subscription's money stays in its envelope, only a bill's rolled away */
+      add(at === month || p.sub ? p.env : ix.remaining || p.env, { name: at === month ? name : FULL_MONTHS[Number(at.slice(5)) - 1] + " " + name, date: p.date, amount: num(p.amount), side: card && p.acct === card.acct ? "card" : "cash" });
+    });
+
+    var done = paidItems(data, ix, card, month);
+    var budget = {};
+    (data.budgets || []).forEach(function (b) { if (b.month === month && !b.del) budget[b.env] = num(b.amount); });
+    (data.purchases || []).forEach(function (it) {
+      if (it.del || it.status === "bought" || itemType(it) === "inflow" || !it.by || it.by > r.end || !ix.env[it.env]) return;
+      var price = num(it.price);
+      if (!(price > 0)) return;
+      if (done[it.id]) return;
+      /* on the card when marked so, or when the Visa share covers it, or is the whole envelope */
+      var share = visaOn(data, month) ? shareOf(data, month, it.env, budget[it.env]) : 0;
+      var onCard = card && (it.on_card === "yes" || (share > 0 && share >= r2(Math.min(price, budget[it.env] || 0))));
+      add(it.env, { name: it.name, date: it.by, amount: price, side: onCard ? "card" : "cash" });
+    });
+    Object.keys(out).forEach(function (k) {
+      out[k].sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    });
+    return out;
+  }
+
+  /*
+   * Money put into an envelope by hand this cycle, less what was moved out of
+   * it afterwards; sending to the card is neither. Money moved out before
+   * never eats what is put in later.
+   */
+  function movedByHand(data, card, month, envId) {
+    return (data.moves || []).filter(function (m) {
+      return !(m.del || m.vshare === "yes" || m.vshare === "park" || m.from_env === m.to_env || (card && m.to_env === card.env) || monthOf(dateOf(m)) !== month);
+    }).map(function (m, i) { return { m: m, i: i }; }).sort(function (a, b) {
+      var x = dateOf(a.m) + String(a.m.ts || "");
+      var y = dateOf(b.m) + String(b.m.ts || "");
+      return x < y ? -1 : x > y ? 1 : a.i - b.i;
+    }).reduce(function (s, x) {
+      var m = x.m;
+      return Math.max(0, r2(s + (m.to_env === envId ? num(m.amount) : 0) - (m.from_env === envId ? num(m.amount) : 0)));
+    }, 0);
+  }
+
+  /*
+   * What an envelope is missing once these charges have been taken: what is
+   * below zero now, and on top of it what the charges still to come will miss.
+   */
+  function shortBy(data, built, month, e, o, charges) {
+    var total = leftOf(o);
+    var card = 0;
+    var cash = 0;
+    charges.forEach(function (x) {
+      if (x.side === "card") card = r2(card + x.amount);
+      else cash = r2(cash + x.amount);
+    });
+    if (o.visa && o.visa.adv) {
+      var unused = r2(o.visa.adv - o.visa.advUsed);
+      var wanted = Math.max(0, card - Math.max(0, o.visa.left - unused));
+      total = r2(total - Math.max(0, unused - wanted));
+    }
+    var coming = 0;
+    if (o.visa && e.kind !== "bill") {
+      /* each side has to hold its own charges; spending over the share and money moved in by hand count against the account side */
+      var over = Math.max(0, -o.visa.left);
+      var free = Math.max(0, r2(o.visa.cash - cash - over));
+      var extra = Math.min(movedByHand(data, built.card, month, e.id), free);
+      var cardNeed = card ? Math.max(0, card - Math.max(0, o.visa.left) - extra) : 0;
+      var cashNeed = card || cash ? Math.max(0, cash + over - o.visa.cash) : 0;
+      coming = cardNeed + cashNeed;
+    } else if (card + cash > 0) coming = card + cash - total;
+    return r2(Math.max(0, -total, coming));
+  }
+
+  /*
+   * The one forecast the Month card, "Next month", the Cut line and Tidy up
+   * all read. No pace and no guessing: what is below zero now, plus dated
+   * charges still to come that will not fit.
+   *   short: [{ env, name, amount, now, by, charges }]
+   *   card:  { owed, available, uncovered, known } or null. known: the shares
+   *          say what is covered; without them a credit account's whole
+   *          amount counts as still to pay, and the Visa is only shown. A card charge not sorted yet changes neither short
+   *          nor uncovered.
+   */
+  function outlook(data, built, month, today, existing) {
+    var mo = built.byMonth[month];
+    var ix = built.index;
+    var out = { short: [], total: 0, dated: {}, card: null, funded: !!(mo && mo.funded) };
+    if (!mo || !mo.funded) return out;
+    var dated = (out.dated = datedCharges(data, built, month, existing));
+    ix.envs.forEach(function (e) {
+      if (built.card && e.id === built.card.env) return;
+      var o = mo.env[e.id];
+      var charges = dated[e.id] || [];
+      var amount = shortBy(data, built, month, e, o, charges);
+      if (amount < 0.005) return;
+      var now = shortBy(data, built, month, e, o, []);
+      var by = null;
+      for (var i = 0; i < charges.length && now < 0.005 && !by; i++) {
+        if (shortBy(data, built, month, e, o, charges.slice(0, i + 1)) >= 0.005) by = charges[i].date;
+      }
+      /* name only the charges on a side that does not hold them */
+      var tight = charges;
+      if (o.visa && e.kind !== "bill") {
+        var sum = function (side) { return charges.reduce(function (t, x) { return x.side === side ? r2(t + x.amount) : t; }, 0); };
+        var over = { card: sum("card") > o.visa.left + 0.004, cash: sum("cash") > o.visa.cash + 0.004 };
+        var only = charges.filter(function (x) { return over[x.side]; });
+        if (only.length) tight = only;
+      }
+      out.short.push({ env: e.id, name: e.name, amount: amount, now: now, by: by, charges: tight });
+      out.total = r2(out.total + amount);
+    });
+
+    var cards = cardOwed(built, month, today);
+    if (!cards.length) return out;
+    /* unsorted: waiting for an envelope. later: next payday pays it. The rest of what is covered is his own money, there now */
+    var c = { owed: 0, available: 0, uncovered: 0, known: false, unsorted: 0, later: 0, mine: 0 };
+    cards.forEach(function (x) {
+      c.owed = r2(c.owed + x.owedNow);
+      c.available = r2(c.available + x.available);
+      if (built.card && x.acct === built.card.acct && visaOn(data, month)) {
+        var ahead = visaAhead(data, built, month);
+        var over = 0;
+        /* spending over a share is that envelope's money, which next payday does not pay */
+        if (!ahead.unpaid) {
+          Object.keys(mo.env).forEach(function (id) {
+            var v = mo.env[id].visa;
+            if (v) over += Math.max(0, v.charged - v.share - v.adv - Math.max(0, v.carry) - v.kept);
+          });
+        }
+        var uncovered = ahead.cover;
+        /* of that, spending over a share: already short in its envelope, or backed by its cash */
+        c.mine = Math.min(uncovered, r2(over));
+        var unsorted = built.unsorted.reduce(function (s, u) { return u.month === month && u.amount > 0 ? r2(s + u.amount) : s; }, 0);
+        unsorted = Math.min(unsorted, Math.max(0, r2(x.owedNow - uncovered)));
+        /* reserved and not yet sent: in his accounts now */
+        var here = r2((ahead.unpaid ? Math.min(ahead.unpaid, visaList(data, built, month).total) : 0) + (built.cardLine || 0));
+        if (!ahead.unpaid) {
+          Object.keys(mo.env).forEach(function (id) {
+            var v = mo.env[id].visa;
+            if (!v) return;
+            var inShare = v.share + Math.max(0, v.carry) + v.kept;
+            /* inside the share: what is still reserved. Over it: what the envelope holds in the account */
+            here += Math.max(0, Math.min(v.charged, inShare, v.held)) + Math.max(0, Math.min(v.charged - inShare - v.adv, v.cash));
+          });
+        }
+        var later = Math.max(0, r2(x.owedNow - uncovered - unsorted - here));
+        /* next payday only pays what next month's shares, and the overspend it repays, add up to */
+        var plan = planFor(data, addMonths(month, 1));
+        var shares = ix.envs.reduce(function (s, e) { return shareable(e) ? s + shareOf(data, addMonths(month, 1), e.id, plan.budgets[e.id]) : s; }, 0);
+        var missed = Math.max(0, r2(later - shares - over - room(data, built, month).due));
+        var payday = paydayCover(data, built, month);
+        c.uncovered = r2(c.uncovered + (payday === null ? uncovered + missed : payday));
+        c.unsorted = unsorted;
+        c.later = payday === null ? r2(later - missed) : 0;
+        c.known = true;
+      } else if (ix.acct[x.acct].type === "credit") c.uncovered = r2(c.uncovered + x.owedNow);
+    });
+    out.card = c;
+    return out;
+  }
+
+  /**
+   * "Next month starts at -X": what is short by the forecast above, plus what
+   * the card owes that nothing covers.
+   * data adds next month's variable total.
+   */
+  function nextMonthStart(built, month, today, data, existing) {
+    var o = outlook(data || {}, built, month, today, existing);
+    var card = o.card ? r2(o.card.uncovered - (o.card.mine || 0)) : 0;
     var out = {
-      overflowCap: fc.overflowCap,
-      overflowPace: fc.overflowPace,
+      outlook: o,
+      short: o.total,
       card: card,
-      cardClosed: r2(cardClosed),
-      cardPlanned: r2(planned),
-      plannedItems: plannedItems,
-      cards: cards,
-      startsAtCap: atCap,
-      startsAtPace: atPace,
+      cards: cardOwed(built, month, today),
+      startsAt: r2(-o.total - card),
       nextVariable: null,
-      nextVariableAfterCap: null,
-      nextVariableAfterPace: null,
+      nextVariableAfter: null,
       reducePct: null,
     };
     if (data) {
       var plan = planFor(data, addMonths(month, 1));
-      var ix = built.index;
       var tot = 0;
-      ix.envs.forEach(function (e) {
+      built.index.envs.forEach(function (e) {
         if (e.kind === "spending" && e.active !== "no") tot += num(plan.budgets[e.id]);
       });
       out.nextVariable = r2(tot);
-      out.nextVariableAfterCap = r2(tot + atCap);
-      out.nextVariableAfterPace = r2(tot + atPace);
-      out.reducePct = tot > 0 ? Math.round((-atCap / tot) * 100) : null;
+      out.nextVariableAfter = r2(tot + out.startsAt);
+      out.reducePct = tot > 0 ? Math.round((-out.startsAt / tot) * 100) : null;
     }
+    return out;
+  }
+
+  /*
+   * The envelopes spent from day by day, the only ones a pace means anything
+   * for: a daily cap, or spending on 5 or more days in one of the last three
+   * cycles. Never one with a subscriptions list or a purchases list.
+   */
+  function dailyEnvs(data, built, month) {
+    var out = {};
+    var listed = {};
+    (data.subs || []).concat(data.purchases || []).forEach(function (x) { if (!x.del) listed[x.env] = true; });
+    built.index.envs.forEach(function (e) {
+      if (e.kind !== "spending" || e.active === "no") return;
+      if (num(e.daily_cap) > 0) out[e.id] = true;
+      else if (!listed[e.id]) {
+        var by = (built.spentBy && built.spentBy.env[e.id]) || {};
+        for (var i = 1; i <= 3; i++) {
+          var r = range(addMonths(month, -i));
+          if (Object.keys(by).filter(function (d) { return d >= r.start && d <= r.end && by[d] > 0; }).length >= 5) out[e.id] = true;
+        }
+      }
+    });
     return out;
   }
 
@@ -1250,9 +1920,10 @@
     debts.sort(function (a, b) {
       return a.endsOn < b.endsOn ? -1 : a.endsOn > b.endsOn ? 1 : 0;
     });
+    var done = paidItems(data, ix, visaCard(ix), month);
     var instalments = (data.purchases || [])
       .filter(function (p) {
-        return !p.del && p.status !== "bought" && itemType(p) === "instalment";
+        return !p.del && p.status !== "bought" && !done[p.id] && itemType(p) === "instalment";
       })
       .sort(function (a, b) {
         return String(a.by || "9999").localeCompare(String(b.by || "9999"));
@@ -1270,61 +1941,154 @@
     };
   }
 
+  var SWEEP_DAYS = 4;
+
   /**
-   * End of month tidy-up: money that spending envelopes will not need moves
-   * to the ones that will run short, and what is left over goes to Remaining.
-   * Never touches funds, bills, an envelope called Car, or one marked no_sweep.
-   * Spare and short use the realistic end figure: at the daily cap if the
-   * envelope has one, otherwise at its own pace.
+   * End of month tidy-up, offered in the last days before payday: money that
+   * spending envelopes will not need moves to the ones the forecast says are
+   * short, and what is left over goes to Remaining. Never from funds, bills,
+   * Subscriptions, an envelope called Car, or one marked no_sweep. What is
+   * still due stays, and a daily envelope keeps its last days of spending.
    */
-  function sweepPlan(built, month, today) {
+  function sweepPlan(built, month, today, data, existing) {
+    data = data || {};
     var fc = forecast(built, month, today);
     var ix = built.index;
+    var look = outlook(data, built, month, today, existing);
+    var daily = dailyEnvs(data, built, month);
+    var subs = subsByEnv(data);
+    var opens = addDay(range(month).end, 1 - SWEEP_DAYS);
+    var open = today >= opens;
+    var short = look.short.map(function (s) { return { env: s.env, name: s.name, need: s.amount }; });
+    /* dated items and instalments of the next cycle are held back where the money is saved */
+    var next = range(addMonths(month, 1));
+    var ahead = {};
+    (data.purchases || []).forEach(function (x) {
+      /* next cycle's dated items, and everything with no date still to buy */
+      if (x.del || x.status === "bought" || itemType(x) === "inflow" || (x.by && (x.by < next.start || x.by > next.end))) return;
+      ahead[x.env] = r2((ahead[x.env] || 0) + num(x.price));
+    });
     var spare = [];
-    var short = [];
     fc.items.forEach(function (it) {
       var e = ix.env[it.env];
-      var end = it.hasCap ? it.atCap : it.atPace;
-      if (end < -0.005) short.push({ env: it.env, name: it.name, need: r2(-end) });
-      else {
-        var skip = e.no_sweep === "yes" || /\bcar\b/i.test(e.name || "") || /^car/i.test(e.id || "");
-        /* an unspent Visa share is room on the card, not money that can be moved */
-        var give = Math.floor(it.cash === null ? end : Math.min(end, it.cash));
-        if (!skip && give >= 1) spare.push({ env: it.env, name: it.name, spare: give });
-      }
+      if (short.some(function (s) { return s.env === it.env; })) return;
+      if (e.no_sweep === "yes" || subs[e.id] || /subscription/i.test(e.name || "") || /^subs/i.test(e.id || "")) return;
+      if (/\bcar\b/i.test(e.name || "") || /^car/i.test(e.id || "")) return;
+      var card = 0;
+      var cash = 0;
+      (look.dated[e.id] || []).forEach(function (x) {
+        if (x.side === "card") card += x.amount;
+        else cash += x.amount;
+      });
+      var o = built.byMonth[month].env[e.id];
+      /* unused room is the card's only: the figures here are read without it */
+      var lent = o.visa ? r2(o.visa.adv - o.visa.advUsed) : 0;
+      var free = it.left - lent - card - cash;
+      /* an unspent Visa share is room on the card, not money that can be moved */
+      if (o.visa) free = Math.min(free, o.visa.cash - cash - Math.max(0, card - o.visa.left));
+      if (daily[e.id]) free = Math.min(free, (it.hasCap ? it.atCap : it.atPace) - lent - card - cash);
+      free = Math.min(free, it.left - lent - card - cash - (ahead[e.id] || 0));
+      var give = Math.floor(r2(free));
+      if (give >= 1) spare.push({ env: it.env, name: it.name, spare: give });
     });
     spare.sort(function (a, b) { return b.spare - a.spare; });
     short.sort(function (a, b) { return b.need - a.need; });
-    var moves = [];
-    var pool = spare.map(function (s) { return { env: s.env, name: s.name, left: s.spare }; });
-    short.forEach(function (sh) {
-      var need = sh.need;
-      pool.forEach(function (p) {
-        if (need < 0.005 || p.left < 1) return;
-        var amt = Math.min(p.left, Math.ceil(need));
-        amt = Math.min(amt, p.left);
-        moves.push({ from: p.env, fromName: p.name, to: sh.env, toName: sh.name, amount: amt, kind: "cover" });
-        p.left -= amt;
-        need = r2(need - amt);
+    /*
+     * Which accounts really hold an envelope's money, own account first, less
+     * what moves already offered take from them.
+     */
+    var held = {};
+    Object.keys(built.byMonth[month].held).forEach(function (k) { held[k] = built.byMonth[month].held[k]; });
+    function takeFrom(env, amount) {
+      var home = homeOf(ix, env);
+      var others = ix.accts.map(function (a) { return a.id; }).filter(function (id) { return id !== home && (!built.card || id !== built.card.acct); });
+      others.sort(function (a, b) { return (held[env + "|" + b] || 0) - (held[env + "|" + a] || 0); });
+      var out = [];
+      var need = amount;
+      (home ? [home] : []).concat(others).forEach(function (id) {
+        var take = r2(Math.min(need, Math.max(0, held[env + "|" + id] || 0)));
+        if (take < 0.005) return;
+        held[env + "|" + id] = r2(held[env + "|" + id] - take);
+        need = r2(need - take);
+        out.push({ acct: id, amount: take });
       });
-      sh.covered = r2(sh.need - need);
-    });
-    var rem = ix.remaining ? ix.env[ix.remaining] : null;
-    if (rem) {
-      pool.forEach(function (p) {
-        if (p.left >= 1) moves.push({ from: p.env, fromName: p.name, to: rem.id, toName: rem.name, amount: p.left, kind: "sweep" });
+      /* books that disagree with themselves: the rest is named on the own account */
+      if (need >= 0.005) {
+        if (out.length && out[0].acct === home) out[0].amount = r2(out[0].amount + need);
+        else out.unshift({ acct: home || "", amount: need });
+      }
+      return out;
+    }
+    function offer(p, to, toName, amount, kind) {
+      takeFrom(p.env, amount).forEach(function (t) {
+        moves.push({ from: p.env, fromName: p.name, fromAcct: t.acct, to: to, toName: toName, amount: t.amount, kind: kind });
       });
     }
-    return { spare: spare, short: short, moves: moves, daysLeft: fc.daysLeft };
+    var moves = [];
+    var pool = spare.map(function (s) { return { env: s.env, name: s.name, left: s.spare }; });
+    if (open) {
+      short.forEach(function (sh) {
+        var need = sh.need;
+        pool.forEach(function (p) {
+          if (need < 0.005 || p.left < 1) return;
+          var amt = Math.min(p.left, Math.ceil(need));
+          offer(p, sh.env, sh.name, amt, "cover");
+          p.left -= amt;
+          need = r2(need - amt);
+        });
+        sh.covered = r2(sh.need - need);
+      });
+      var rem = ix.remaining ? ix.env[ix.remaining] : null;
+      if (rem) {
+        pool.forEach(function (p) {
+          if (p.left >= 1) offer(p, rem.id, rem.name, p.left, "sweep");
+        });
+      }
+    }
+    return { open: open, opens: opens, spare: spare, short: short, moves: moves, daysLeft: fc.daysLeft };
   }
 
   /* what is owed on the card now, by the books */
-  function visaOwed(built, month) {
+  function visaBooked(built, month) {
     var c = built.card;
     var mo = built.byMonth[month];
     if (!c || !mo) return 0;
     var avail = Math.min(mo.env[c.env] ? mo.env[c.env].left : c.limit, mo.acct[c.acct] ? mo.acct[c.acct].left : c.limit);
-    return Math.max(0, r2(c.limit - avail));
+    return r2(c.limit - avail);
+  }
+
+  function visaOwed(built, month) {
+    return Math.max(0, visaBooked(built, month));
+  }
+
+  /*
+   * The card's own line of the budget is in the books from the day the month
+   * opens, before any money is sent: until it is sent the card still owes it.
+   */
+  function cardLine(data, built, month) {
+    var card = built.card;
+    var mo = built.byMonth[month];
+    if (!card || month !== built.current || !mo || !mo.acct[card.acct]) return 0;
+    var row = (data.months || []).filter(function (m) { return m.id === month; })[0] || {};
+    if (String(row.transfers_done || "").split(",").indexOf(card.acct) >= 0) return 0;
+    var ix = built.index;
+    var salary = ix.settings.salary_acct || homeOf(ix, ix.remaining);
+    var direct = (ix.settings.visa_pay_acct || salary) === salary;
+    var sent = (data.moves || []).some(function (m) {
+      var id = String(m.id);
+      return !m.del && (id.indexOf("vp1-" + month + "-" + card.env + "-") === 0 || (direct && id.indexOf("vp2-" + month + "-") === 0));
+    });
+    return sent ? 0 : Math.max(0, r2(num(mo.acct[card.acct].funding)));
+  }
+
+  /*
+   * What the card owes: the one figure every screen says. Money planned for it
+   * and not sent never lowers it. (visaOwed is the books' own figure, for the
+   * payday moves only.) What covers it is worked out once, in outlook().card.
+   */
+  function cardOwes(built, month) {
+    /* added before the floor at zero: a line larger than the debt must not be owed on top of it */
+    return Math.max(0, r2(visaBooked(built, month) + (month === built.current ? built.cardLine || 0 : 0)));
   }
 
   /*
@@ -1346,6 +2110,10 @@
       var want = r2(o.visa.held + over);
       if (want >= 0.005) list.push({ env: e.id, want: want, amount: 0, over: over, unsent: Math.min(o.visa.unsent, o.visa.held), budget: o.budget });
     });
+    /* last cycle's room, its own line */
+    var rentEnv = ix.settings.visa_extra_env || "rent";
+    var owing = roomOwing(data, built, month);
+    if (owing >= 0.005) list.push({ env: ix.env[rentEnv] ? rentEnv : ix.remaining, room: true, want: owing, amount: 0, over: 0, unsent: 0 });
     /* when the card owes less than the list: what was really overspent goes first, then the rest in order */
     var room = out.owed;
     function give(x, up) {
@@ -1354,8 +2122,10 @@
       room = r2(room - add);
     }
     list.forEach(function (x) { give(x, x.over); });
+    /* then last cycle's room: it is already charged, like an overspend */
+    list.forEach(function (x) { if (x.room) give(x, x.want); });
     /* then bills: their money is for a charge already made or coming by itself */
-    list.forEach(function (x) { if (ix.env[x.env].kind === "bill") give(x, x.want); });
+    list.forEach(function (x) { if (!x.room && ix.env[x.env].kind === "bill") give(x, x.want); });
     /* then what was left over from last month, then this month's */
     list.forEach(function (x) { give(x, r2(x.over + x.unsent)); });
     list.forEach(function (x) { give(x, x.want); });
@@ -1363,7 +2133,10 @@
     list.forEach(function (x) {
       wanted = r2(wanted + x.want);
       out.total = r2(out.total + x.amount);
-      out.rows.push({ env: x.env, want: x.want, amount: x.amount, over: x.over, unsent: Math.max(0, r2(Math.min(x.unsent, x.amount - x.over))), from: sourcesOf(data, ix, month, x.env, x.budget, x.amount) });
+      var real = x.room ? roomLeftSources(data, built, month, x.amount, rentEnv) : null;
+      var row = { env: x.env, want: x.want, amount: x.amount, over: x.over, unsent: Math.max(0, r2(Math.min(x.unsent, x.amount - x.over))), from: real ? real.from : sourcesOf(data, ix, month, x.env, x.budget, x.amount) };
+      if (x.room) { row.room = true; row.short = real.short; }
+      out.rows.push(row);
     });
     out.stays = r2(wanted - out.total);
     out.beyond = Math.max(0, r2(out.owed - wanted));
@@ -1470,12 +2243,15 @@
     var room = {};
     Object.keys(per).forEach(function (a) { room[a] = per[a]; });
     var there = parked(data, card.env, month);
+    var taken = {};
     var items = [];
     function item(env, kind, from, amount) {
       var left = amount;
       var was = there[env];
-      if (was && was.acct === from && from === pay && was.amount > 0.004) {
-        var p = r2(Math.min(left, was.amount));
+      var waits = was ? r2(was.amount - (taken[env] || 0)) : 0;
+      if (was && was.acct === from && from === pay && waits > 0.004) {
+        var p = r2(Math.min(left, waits));
+        taken[env] = r2((taken[env] || 0) + p);
         items.push({ env: env, kind: kind, from: from, amount: p, source: "there" });
         left = r2(left - p);
       }
@@ -1495,12 +2271,17 @@
     wants.forEach(function (w) {
       sourcesOf(data, ix, month, w.env, budget[w.env] || 0, w.want).forEach(function (f) { item(w.env, "share", f.acct, f.amount); });
     });
+    /* last cycle's used room, never more than the card owes. It is already charged, so it is paid before the new shares */
+    var due = Math.max(0, r2(Math.min(roomOwing(data, built, month), visaOwed(built, month))));
+    var fromRent = 0;
+    roomSources(data, built, month, due, opt.rentEnv).forEach(function (f) {
+      if (f.env === opt.rentEnv) fromRent = f.amount;
+      item(f.env, "room", f.acct, f.amount);
+    });
     var rent = null;
     if (opt.rentEnv && ix.env[opt.rentEnv]) {
-      var sent = (data.moves || []).reduce(function (s, m) {
-        return !m.del && m.from_env === opt.rentEnv && m.to_env === card.env && String(m.id).indexOf("vp") !== 0 && monthOf(dateOf(m)) === month ? r2(s + num(m.amount)) : s;
-      }, 0);
-      rent = { env: opt.rentEnv, amount: Math.max(0, r2((budget[opt.rentEnv] || 0) - sent)) };
+      /* what the tick adds: the rent share less what the room already takes from it */
+      rent = { env: opt.rentEnv, amount: Math.max(0, r2(rentUnsent(data, built, month, opt.rentEnv) - fromRent)) };
       if (opt.rent && rent.amount > 0) item(opt.rentEnv, "rent", homeOf(ix, opt.rentEnv), rent.amount);
     }
 
@@ -1546,6 +2327,10 @@
       own: own,
       items: items,
       rent: rent,
+      room: due,
+      roomRent: fromRent,
+      /* what Remaining does not have of it: said, never hidden */
+      roomShort: Math.max(0, r2(due - fromRent - Math.max(0, mo.env[ix.remaining] ? mo.env[ix.remaining].left : 0))),
       send: pay === salaryAcct ? 0 : total(function (x) { return x.source === "salary"; }),
       total: total(function () { return true; }),
       unsent: wants.reduce(function (s, w) { return r2(s + w.unsent); }, 0),
@@ -1554,8 +2339,72 @@
     };
   }
 
+  /*
+   * What the paying account still holds from before the payday: what it held,
+   * less what has left it since by anything but the payday's own steps.
+   */
+  function stillBefore(data, month, plan) {
+    var gone = (data.moves || []).reduce(function (s, x) {
+      if (x.del || monthOf(dateOf(x)) !== month || /^vp\d-/.test(x.id) || x.from_acct === x.to_acct) return s;
+      return r2(s + (x.from_acct === plan.payAcct ? num(x.amount) : x.to_acct === plan.payAcct ? -num(x.amount) : 0));
+    }, 0);
+    return Math.max(0, r2(plan.before - Math.max(0, gone)));
+  }
+
+  /* an envelope's money in its account now, and after these share rows are written */
+  function shareCash(data, today, month, envId, writes) {
+    function cash(d) {
+      var mo = build(d, today).byMonth[month];
+      var o = mo && mo.funded ? mo.env[envId] : null;
+      return o ? (o.visa ? o.visa.cash : o.left) : null;
+    }
+    var rows = {};
+    writes.forEach(function (w) { rows[w.row.id] = w.row; });
+    var next = Object.assign({}, data, {
+      vshares: (data.vshares || []).filter(function (x) { return !rows[x.id]; }).concat(Object.keys(rows).map(function (id) { return rows[id]; }).filter(function (x) { return !x.del; })),
+    });
+    var before = cash(data);
+    return before === null ? null : { before: before, after: cash(next) };
+  }
+
+  /*
+   * The first dated bill paid from an account that will not hold enough for
+   * it: { acct, name, date, by }. An envelope that is itself short is said on
+   * its own line and left out here.
+   */
+  function accountShort(data, built, look) {
+    var mo = built.byMonth[built.current];
+    if (!mo || !look.funded) return null;
+    var said = {};
+    look.short.forEach(function (x) { said[x.env] = true; });
+    var due = [];
+    Object.keys(look.dated).forEach(function (id) {
+      if (said[id]) return;
+      look.dated[id].forEach(function (x) {
+        var acct = x.side === "card" ? null : homeOf(built.index, id);
+        if (acct && mo.acct[acct]) due.push({ acct: acct, name: x.name, date: x.date, amount: x.amount });
+      });
+    });
+    due.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    var left = {};
+    for (var i = 0; i < due.length; i++) {
+      var d = due[i];
+      var card = built.card && d.acct === built.card.acct;
+      if (card) continue;
+      if (left[d.acct] === undefined) left[d.acct] = mo.acct[d.acct].left;
+      left[d.acct] = r2(left[d.acct] - d.amount);
+      if (left[d.acct] < -0.005) return { acct: d.acct, name: d.name, date: d.date, by: r2(-left[d.acct]) };
+    }
+    return null;
+  }
+
   function moveId(step, month, parts) {
     return (step + "-" + month + "-" + parts.join("-")).slice(0, 64);
+  }
+
+  /* the room's transfer and the rent's can share an envelope and account: each keeps its own row */
+  function sendId(month, x) {
+    return moveId("vp1", month, x.kind === "room" ? [x.env, x.from, x.source, "room"] : [x.env, x.from, x.source]);
   }
 
   /*
@@ -1568,7 +2417,7 @@
     return plan.items
       .filter(function (x) { return part === "salary" ? x.source === "salary" : x.source === "own" && x.from === part; })
       .map(function (x) {
-        return { id: moveId("vp1", month, [x.env, x.from, x.source]), from_env: x.env, from_acct: x.from, to_env: x.env, to_acct: plan.payAcct, amount: x.amount, note: "Visa payday", vshare: "park", del: "" };
+        return { id: sendId(month, x), from_env: x.env, from_acct: x.from, to_env: x.env, to_acct: plan.payAcct, amount: x.amount, note: "Visa payday", vshare: "park", del: "" };
       });
   }
 
@@ -1585,9 +2434,9 @@
     var order = [];
     var lineWaiting = 0;
     plan.items.forEach(function (x) {
-      var sent = direct || x.source === "there" || live[moveId("vp1", month, [x.env, x.from, x.source])];
+      var sent = direct || x.source === "there" || live[sendId(month, x)];
       if (!sent) return;
-      var k = x.env + "|" + x.from;
+      var k = x.env + "|" + x.from + (x.kind === "room" ? "|room" : "");
       if (!ready[k]) {
         ready[k] = { env: x.env, from: x.from, kind: x.kind, amount: 0 };
         order.push(k);
@@ -1602,7 +2451,8 @@
       var m = live[id];
       if (m.vshare === "yes" && m.to_env === plan.cardEnv && id.indexOf("vp") !== 0 && monthOf(dateOf(m)) === month) byList[m.from_env + "|" + m.from_acct] = r2((byList[m.from_env + "|" + m.from_acct] || 0) + num(m.amount));
     });
-    var rank = { visa: 0, share: 1, rent: 2 };
+    var rank = { visa: 0, room: 1, share: 2, rent: 3 };
+    var taken = {};
     var room = r2(visaOwed(built, month) + lineWaiting);
     var out = [];
     order
@@ -1612,14 +2462,40 @@
         var from = direct ? x.from : plan.payAcct;
         /* what was since paid from the Visa list is not paid again: only the money still waiting goes */
         var k = x.env + "|" + from;
-        var still = direct ? r2(x.amount - (byList[k] || 0)) : (waiting[x.env] && waiting[x.env].acct === from ? waiting[x.env].amount : 0);
+        /* the room was already netted against what was paid from the Visa list */
+        var still = direct ? r2(x.amount - (x.kind === "room" ? 0 : byList[k] || 0)) : (waiting[x.env] && waiting[x.env].acct === from ? r2(waiting[x.env].amount - (taken[x.env] || 0)) : 0);
         var amount = r2(Math.min(x.amount, room, Math.max(0, still)));
         if (amount < 0.005) return;
+        taken[x.env] = r2((taken[x.env] || 0) + amount);
         room = r2(room - amount);
         if (x.kind === "visa" && from === plan.cardAcct) return;
-        out.push({ id: moveId("vp2", month, [x.env, x.from]), from_env: x.env, from_acct: from, to_env: plan.cardEnv, to_acct: plan.cardAcct, amount: amount, note: "Visa payday", vshare: x.kind === "share" ? "yes" : "", del: "" });
+        out.push({ id: moveId("vp2", month, x.kind === "room" ? [x.env, x.from, "room"] : [x.env, x.from]), from_env: x.env, from_acct: from, to_env: plan.cardEnv, to_acct: plan.cardAcct, amount: amount, note: "Visa payday", vshare: x.kind === "share" ? "yes" : x.kind === "room" ? "room" : "", del: "" });
       });
     return out;
+  }
+
+  /*
+   * Payday before the card is paid: what the card still needs once the whole
+   * list, the ticked rent included, has gone to it. null when payday is not
+   * waiting (paid, or done the longer way). The same figure as payday step 4.
+   */
+  function paydayCover(data, built, month) {
+    var card = built.card;
+    var row = (data.months || []).filter(function (m) { return m.id === month; })[0];
+    if (!card || month !== built.current || !row || row.status !== "open" || !visaOn(data, month)) return null;
+    var moves = (data.moves || []).filter(function (m) { return !m.del; });
+    function has(prefix) { return moves.some(function (m) { return String(m.id).indexOf(prefix) === 0; }); }
+    if (has("vp2-" + month + "-")) return null;
+    var done = String(row.transfers_done || "").split(",").filter(String);
+    var settings = built.index.settings;
+    var plan = null;
+    if (done.length || has("vp1-" + month + "-")) {
+      try { plan = JSON.parse(settings["visa_plan_" + month] || "null"); } catch (e) { plan = null; }
+      if (!plan && (done.length || moves.some(function (m) { return m.vshare === "yes" && m.to_env === card.env && String(m.id).indexOf("vp") !== 0 && monthOf(dateOf(m)) === month; }))) return null;
+    } else if (moves.some(function (m) { return m.vshare === "yes" && m.to_env === card.env && monthOf(dateOf(m)) === month; })) return null;
+    if (!plan) plan = visaPayday(data, built, month, { acct: settings.visa_pay_acct || settings.salary_acct || homeOf(built.index, built.index.remaining), rentEnv: settings.visa_extra_env || "rent", rent: settings["visa_rent_" + month] === "yes" });
+    var waiting = has("vp1-" + month + "-" + plan.cardEnv + "-") ? 0 : plan.items.reduce(function (s, x) { return x.kind === "visa" ? r2(s + x.amount) : s; }, 0);
+    return Math.max(0, r2(visaOwed(built, month) + waiting - plan.total));
   }
 
   /*
@@ -1646,7 +2522,7 @@
       if (d > cut) newer += amt;
       else if (paid && d >= paid) afterPaying += amt;
     });
-    var amount = r2(visaOwed(built, month) - newer);
+    var amount = r2(cardOwes(built, month) - newer);
     if (amount < 0.005) return null;
     var next = addMonths(cut.slice(0, 7), 1);
     return { amount: amount, cut: cut, due: next + "-" + pad(c.day), after: !!paid && amount <= r2(afterPaying) };
@@ -1662,18 +2538,275 @@
     var mo = built.byMonth[month];
     var closing = visaClosing(data, built, month);
     var unpaid = closing ? closing.amount : 0;
-    var spend = Math.max(0, r2(visaOwed(built, month) - unpaid));
+    var spend = Math.max(0, r2(cardOwes(built, month) - unpaid));
     var shares = 0;
     var unsorted = 0;
     Object.keys(mo ? mo.env : {}).forEach(function (id) {
       var v = mo.env[id].visa;
-      if (v) shares += Math.max(0, Math.min(v.charged, v.share + Math.max(0, v.carry) + v.kept));
+      if (v) shares += Math.max(0, Math.min(v.charged, v.share + v.adv + Math.max(0, v.carry) + v.kept));
     });
     built.unsorted.forEach(function (u) {
       if (u.month === month && u.amount > 0) unsorted += u.amount;
     });
-    var cover = unpaid ? unpaid - visaList(data, built, month).total : spend - shares - unsorted;
-    return { unpaid: unpaid, cover: Math.max(0, r2(cover)), next: r2(Math.min(spend, shares)) };
+    /* charges outside the envelopes that the room holds are paid next payday too */
+    var r = room(data, built, month);
+    var cover = unpaid ? unpaid - visaList(data, built, month).total - (built.cardLine || 0) : spend - shares - unsorted - r.paid;
+    var next = r2(Math.min(spend, shares + r.paid));
+    return { unpaid: unpaid, cover: Math.max(0, r2(cover)), next: next, room: r2(Math.min(next, r.due)) };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /*  transfers between his accounts, as the bank reports them          */
+  /* ---------------------------------------------------------------- */
+
+  /* the most a bank takes on a transfer: a nearby amount is worth a question, never a silent match */
+  var BANK_FEE = 5.75;
+
+  /* the books settle a message only at the same amount, or with the fee the message itself shows */
+  function exactMoney(said, booked, fee) {
+    return Math.abs(r2(said - booked)) < 0.01 || (num(fee) > 0 && (Math.abs(r2(said - booked - fee)) < 0.01 || Math.abs(r2(booked - said - fee)) < 0.01));
+  }
+
+  /* the two halves of a transfer against each other: equal, or the fee on top on the sending side */
+  function sameMoney(said, booked, side) {
+    var over = r2(said - booked);
+    return Math.abs(over) < 0.01 || (side !== "in" && over > 0 && over <= BANK_FEE);
+  }
+
+  /*
+   * A transfer already in the books: a move logged by hand (or several between
+   * the same two accounts), or a payday transfer he ticked. m: { from, to,
+   * side, amount, date }; used: refs other messages hold. Returns a ref or "".
+   */
+  /* moves already in the books between these accounts, as rows for the one rule */
+  function moneyMoves(data, m, used) {
+    return (data.moves || []).filter(function (x) {
+      return !x.del && x.from_acct && x.to_acct && x.from_acct !== x.to_acct && x.vshare !== "park" &&
+        (!m.from || x.from_acct === m.from) && (!m.to || x.to_acct === m.to);
+    }).map(function (x) { return { id: x.id, type: "move", out: true, amount: num(x.amount), date: dateOf(x), month: "", held: !!used[x.id], x: x }; });
+  }
+
+  function moveNews(m) {
+    return { how: "move", out: true, amount: m.amount, date: m.date, fee: m.fee };
+  }
+
+  function movedBefore(data, m, used) {
+    if (!m.date || (!m.from && !m.to)) return "";
+    var rows = moneyMoves(data, m, used);
+    var one = rows.filter(function (r) { return isSameMoney(moveNews(m), r) === "yes"; })
+      .sort(function (a, b) { return Math.abs(daysBetween(a.date, m.date)) - Math.abs(daysBetween(b.date, m.date)); })[0];
+    if (one) return one.id;
+    var near = rows.filter(function (r) { return !r.held && Math.abs(daysBetween(r.date, m.date)) <= 3; });
+    if (m.from && m.to && near.length > 1) {
+      var sum = near.reduce(function (s, x) { return r2(s + x.amount); }, 0);
+      if (exactMoney(m.amount, sum, m.fee)) return near.map(function (x) { return x.id; }).join(",");
+    }
+    var pay = paydayTransfer(data, m);
+    return pay && pay.ticked && !used[pay.ref] ? pay.ref : "";
+  }
+
+  /* a move close to the message but not the same: he is asked, nearest first */
+  function nearMove(data, m, used) {
+    if (!m.date || (!m.from && !m.to)) return null;
+    var row = moneyMoves(data, m, used).filter(function (r) { return isSameMoney(moveNews(m), r) !== "no"; })
+      .sort(function (a, b) { return Math.abs(a.amount - m.amount) - Math.abs(b.amount - m.amount); })[0];
+    return row ? row.x : null;
+  }
+
+  /* does this look like this cycle's payday transfer to an account? The budget already counts that money there */
+  function paydayTransfer(data, m) {
+    if (!m.to || !m.date) return null;
+    var month = monthOf(m.date);
+    var start = range(month).start;
+    if (daysBetween(start, m.date) > 5) return null;
+    var row = (data.months || []).filter(function (x) { return x.id === month; })[0];
+    if (!row) return null;
+    var ix = index(data);
+    var salaryAcct = ix.settings.salary_acct || homeOf(ix, ix.remaining);
+    if (m.to === salaryAcct || (m.from && m.from !== salaryAcct)) return null;
+    var amounts = [];
+    try {
+      var plan = JSON.parse(ix.settings["visa_plan_" + month] || "null");
+      if (plan) {
+        (plan.accounts || []).forEach(function (a) { if (a.acct === m.to) amounts.push(num(a.amount)); });
+        if (plan.payAcct === m.to) amounts.push(num(plan.send), r2(num(plan.send) + amounts.reduce(function (s, x) { return s + x; }, 0)));
+      }
+    } catch (e) { /* no stored plan: the plain sheet below */ }
+    var budget = {};
+    (data.budgets || []).forEach(function (b) { if (b.month === month && !b.del) budget[b.env] = num(b.amount); });
+    transferSheet(data, month, budget, num(row.salary)).banks.forEach(function (b) {
+      b.rows.forEach(function (r) { if (r.acct === m.to) amounts.push(r.amount); });
+    });
+    if (!amounts.some(function (x) { return x > 0 && exactMoney(m.amount, x, m.fee); })) return null;
+    return { ref: "tick-" + month + "-" + m.to, ticked: String(row.transfers_done || "").split(",").indexOf(m.to) >= 0 };
+  }
+
+  /*
+   * Is this transfer between his accounts one of the payday's own? The money
+   * often goes in two hops: salary to the paying account in one sum, then on
+   * from there, so both starting places count.
+   */
+  function paydayOwn(data, m, plan) {
+    if (paydayTransfer(data, m)) return true;
+    if (!m.to || !m.date) return false;
+    var month = monthOf(m.date);
+    if (daysBetween(range(month).start, m.date) > 5) return false;
+    var row = (data.months || []).filter(function (x) { return x.id === month; })[0];
+    if (!row) return false;
+    var ix = index(data);
+    var salary = ix.settings.salary_acct || homeOf(ix, ix.remaining);
+    var pay = (plan && plan.payAcct) || ix.settings.visa_pay_acct || salary;
+    var fromPay = !m.from || m.from === pay;
+    var fromSalary = !m.from || m.from === salary;
+    var bank = ix.acct[pay] && ix.acct[pay].bank;
+    var amounts = [];
+    var together = 0;
+    function row1(acct, amount) {
+      if (acct === m.to && fromPay) amounts.push(num(amount));
+      if (ix.acct[acct] && ix.acct[acct].bank === bank) together = r2(together + num(amount));
+    }
+    var budget = {};
+    (data.budgets || []).forEach(function (b) { if (b.month === month && !b.del) budget[b.env] = num(b.amount); });
+    var sheet = [];
+    transferSheet(data, month, budget, num(row.salary)).banks.forEach(function (b) { sheet = sheet.concat(b.rows); });
+    sheet.forEach(function (r) { row1(r.acct, r.amount); });
+    if (m.to === pay && fromSalary && pay !== salary) amounts.push(together);
+    if (plan) {
+      together = num(plan.send);
+      (plan.accounts || []).forEach(function (a) { row1(a.acct, a.amount); });
+      if (m.to === pay && fromSalary && pay !== salary) amounts.push(num(plan.send), together);
+    }
+    return amounts.some(function (x) { return x > 0 && exactMoney(m.amount, x, m.fee); });
+  }
+
+  /*
+   * Are these the two messages of one transfer? One says money left, one says
+   * it arrived, within a quarter of an hour, on accounts that do not clash.
+   * a, b: { from, to, side, amount, at (minutes) }
+   */
+  function onePair(a, b) {
+    if (!a.side || !b.side || a.side === b.side) return false;
+    var out = a.side === "out" ? a : b;
+    var into = a.side === "out" ? b : a;
+    if (Math.abs(out.at - into.at) > 15 || !sameMoney(out.amount, into.amount, "out")) return false;
+    if (out.from && into.from && out.from !== into.from) return false;
+    if (out.to && into.to && out.to !== into.to) return false;
+    var from = out.from || into.from;
+    var to = into.to || out.to;
+    return !(from && to && from === to);
+  }
+
+  /*
+   * One side out, one side in, same day, same money, accounts that do not
+   * clash: "sure" when they are one pair by the clock, or when both messages
+   * name both accounts alike and arrived together; else "ask".
+   * a, b: { from, to, side, amount, at, date }
+   */
+  function sameTransfer(a, b) {
+    if (onePair(a, b)) return "sure";
+    if (!a.date || a.date !== b.date || !onePair(Object.assign({}, a, { at: 0 }), Object.assign({}, b, { at: 0 }))) return "";
+    return "ask";
+  }
+
+  /*
+   * The bank's own balance against the app's, as of the time of the bank's last
+   * message. msgs: [{ balance, date, time }] of one account's messages; book:
+   * what the app says now; waiting: messages of that account not dealt with yet.
+   * more (optional): { data, built, acct, month, at: rowId -> "date time" of
+   * the bank message a row came from }. What is dated or typed after the
+   * message is left out and reported in since, never called a difference. The
+   * card's budget line that has not been sent yet is not counted as paid.
+   */
+  function bankCheck(msgs, book, waiting, more) {
+    function at(date, time) { return date + " " + (time ? String(time).padStart(5, "0") : "00:00"); }
+    var last = msgs.slice().sort(function (a, b) { return at(a.date, a.time) < at(b.date, b.time) ? -1 : at(a.date, a.time) > at(b.date, b.time) ? 1 : 0; }).pop();
+    if (!last) return null;
+    var planned = 0;
+    var later = []; /* { amount: what it did to the account, maybe: the bank may already know it } */
+    if (more && more.built && more.built.byMonth[more.month]) {
+      var data = more.data;
+      var ix = more.built.index;
+      var id = more.acct;
+      var when = at(last.date, last.time);
+      var settings = ix.settings;
+      var months = {};
+      (data.months || []).forEach(function (m) { months[m.id] = m; });
+      /* a row's time: the bank message it came from, else the day it is dated and, that same day, when it was typed (Riyadh) */
+      var after = function (rowId, date, ts, correction) {
+        var said = more.at && more.at[rowId];
+        if (said) {
+          if (said.slice(0, 10) === last.date ? said.length > 10 && said > when : said > when) later.push({ row: rowId, maybe: false });
+          else return null;
+        } else {
+          if (date < last.date) return null;
+          var typed = Date.parse(ts || "");
+          var stamp = isNaN(typed) ? "9999" : new Date(typed + 3 * 3600000).toISOString().slice(0, 16).replace("T", " ");
+          if (date === last.date && stamp <= when) return null;
+          later.push({ row: rowId, maybe: correction || date === last.date });
+        }
+        return later[later.length - 1];
+      };
+      var count = function (amount, rowId, date, ts, correction) {
+        if (!amount || monthOf(date) > more.month) return;
+        var x = after(rowId, date, ts, correction);
+        if (x) x.amount = amount;
+      };
+      var acctOf = function (acct, envRef) {
+        if (acct && ix.acct[acct]) return acct;
+        var e = findEnv(ix, envRef) || ix.env[ix.remaining];
+        return e ? homeOf(ix, e.id) : null;
+      };
+      (data.payments || []).forEach(function (p) {
+        if (p.del) return;
+        var mine = p.kind === "opening" ? p.acct === id : acctOf(p.acct, p.env) === id;
+        if (mine) count(-num(p.amount), p.id, dateOf(p), p.ts, p.kind === "adjust");
+      });
+      (data.moves || []).forEach(function (m) {
+        if (m.del) return;
+        var from = m.from_acct || (m.from_env ? homeOf(ix, m.from_env) : null);
+        var to = m.to_acct || (m.to_env ? homeOf(ix, m.to_env) : null);
+        if (from !== to && (from === id || to === id)) count(to === id ? num(m.amount) : -num(m.amount), m.id, dateOf(m), m.ts, false);
+      });
+      (data.reserve_moves || []).forEach(function (m) {
+        if (!m.del && m.acct === id) count(m.dir === "out" ? num(m.amount) : -num(m.amount), m.id, dateOf(m), m.ts, false);
+      });
+      /* the card's own line lands in the books when the month opens, before anything is sent */
+      var card = more.built.card;
+      var line = card && card.acct === id ? cardLine(data, more.built, more.built.current) : 0;
+      planned = line;
+      /* payday money of a month opened after the message */
+      Object.keys(months).forEach(function (m) {
+        var mo = more.built.byMonth[m];
+        var opened = Date.parse(months[m].opened || "");
+        if (!mo || m > more.month || isNaN(opened) || !mo.acct[id]) return;
+        var amount = r2(num(mo.acct[id].funding) - (m === more.built.current ? line : 0));
+        if (amount && new Date(opened + 3 * 3600000).toISOString().slice(0, 16).replace("T", " ") > when) later.push({ amount: amount, maybe: false });
+      });
+      later = later.filter(function (x) { return x.amount; });
+    }
+    var since = r2(later.reduce(function (s, x) { return s + x.amount; }, 0));
+    var app = r2(num(book) - planned - since);
+    var diff = r2(app - last.balance);
+    function result(state, counted, unsent) {
+      return { bank: last.balance, date: last.date, app: app, diff: state === "matches" ? 0 : diff, since: counted, planned: unsent, state: state };
+    }
+    if (diff === 0) return result("matches", since, planned);
+    if (r2(num(book) - last.balance) === 0) return result("matches", 0, 0);
+    /* a correction, a typed entry of that same day or the card's line may already be in the bank's figure */
+    var maybe = later.filter(function (x) { return x.maybe; });
+    if (planned) maybe.push({ amount: planned, line: true });
+    maybe = maybe.slice(-12);
+    for (var bits = 1; bits < 1 << maybe.length; bits++) {
+      var add = 0;
+      var lineIn = false;
+      for (var i = 0; i < maybe.length; i++) {
+        if (!(bits & (1 << i))) continue;
+        add += maybe[i].amount;
+        if (maybe[i].line) lineIn = true;
+      }
+      if (r2(app + add - last.balance) === 0) return result("matches", r2(since - add + (lineIn ? planned : 0)), lineIn ? 0 : planned);
+    }
+    return result(waiting ? "waiting" : "differs", since, planned);
   }
 
   /* what an envelope has left and has spent, the card side included */
@@ -1689,16 +2822,36 @@
     VISA_FROM: VISA_FROM,
     visaCard: visaCard,
     visaOn: visaOn,
+    advanceOf: advanceOf,
+    room: room,
+    advanceCheck: advanceCheck,
+    roomOwing: roomOwing,
+    closeAmount: closeAmount,
+    paidItems: paidItems,
     shareable: shareable,
     shareRow: shareRow,
     shareOf: shareOf,
     visParts: visParts,
     cardCharge: cardCharge,
     visaOwed: visaOwed,
+    cardLine: cardLine,
+    paydayOwn: paydayOwn,
+    stillBefore: stillBefore,
+    shareCash: shareCash,
+    accountShort: accountShort,
+    cardOwes: cardOwes,
     visaList: visaList,
     visaClosing: visaClosing,
     visaAhead: visaAhead,
     visaPayday: visaPayday,
+    paydayCover: paydayCover,
+    skippedList: skippedList,
+    typedFor: typedFor,
+    isSameMoney: isSameMoney,
+    pickSame: pickSame,
+    moneyRows: moneyRows,
+    lateMove: lateMove,
+    settleDate: settleDate,
     visaSendMoves: visaSendMoves,
     visaPayMoves: visaPayMoves,
     parked: parked,
@@ -1726,6 +2879,15 @@
     planFor: planFor,
     billId: billId,
     duePosts: duePosts,
+    expectedList: expectedList,
+    postsItself: postsItself,
+    CONFIRM_FROM: CONFIRM_FROM,
+    movedBefore: movedBefore,
+    nearMove: nearMove,
+    sameTransfer: sameTransfer,
+    paydayTransfer: paydayTransfer,
+    onePair: onePair,
+    bankCheck: bankCheck,
     subDate: subDate,
     subId: subId,
     subAcct: subAcct,
@@ -1739,6 +2901,9 @@
     cardOwed: cardOwed,
     lastCut: lastCut,
     nextMonthStart: nextMonthStart,
+    datedCharges: datedCharges,
+    outlook: outlook,
+    dailyEnvs: dailyEnvs,
     monthsBetween: monthsBetween,
     endDates: endDates,
     sweepPlan: sweepPlan,

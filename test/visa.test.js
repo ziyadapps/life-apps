@@ -21,8 +21,8 @@ function books() {
       { id: "mine", name: "My Allowance", kind: "spending", home_acct: "wallet", standard: 900, daily_cap: 24, order: 1 },
       { id: "baby", name: "Child", kind: "spending", home_acct: "main", standard: 450, order: 2 },
       { id: "dining", name: "Eating Out", kind: "spending", home_acct: "main", standard: 600, order: 3 },
-      { id: "subs", name: "Subscriptions", kind: "spending", home_acct: "digital", standard: 60, order: 4 },
-      { id: "phone", name: "Phone", kind: "bill", home_acct: "main", due_day: 28, standard: 180, order: 5 },
+      { id: "subs", name: "Subscriptions", kind: "spending", home_acct: "digital", standard: 60, posts: "self", order: 4 },
+      { id: "phone", name: "Phone", kind: "bill", home_acct: "main", due_day: 28, standard: 180, posts: "self", order: 5 },
       { id: "rent", name: "Rent", kind: "fund", home_acct: "save", standard: 2400, order: 6 },
       { id: "visa", name: "Visa", kind: "fund", home_acct: "visa", target: 6600, order: 7 },
       { id: "remaining", name: "Remaining", kind: "remaining", home_acct: "main", order: 9 },
@@ -302,7 +302,9 @@ test("an unspent Visa share is not swept as cash, and card charges are not count
   charge(d, "2027-01-02", 60, "mine");
   b = C.build(d, "2027-01-22");
   var open1 = C.cardOwed(b, "2027-01", "2027-01-22")[0].open;
-  near(C.nextMonthStart(b, "2027-01", "2027-01-22", d).card, open1 - 60);
+  /* the 300 left of December is all nothing covers: the sorted 60 is its envelope's */
+  near(C.nextMonthStart(b, "2027-01", "2027-01-22", d).card, 300);
+  near(open1, 60);
 });
 
 test("no share set: January behaves exactly as before", function () {

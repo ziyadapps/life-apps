@@ -81,21 +81,20 @@ test("card owed: spend before the cut is on the closed statement until paid", fu
   near(c2.owedNow, 0);
 });
 
-test("nextMonthStart: overflow at cap plus the card, with next month's variable total", function () {
+test("nextMonthStart: what is short plus the card, with next month's variable total", function () {
   var d = fixture();
   var b = Calc.build(d, TODAY);
   var n = Calc.nextMonthStart(b, "2026-12", TODAY, d);
-  near(n.card, 439.27);
-  near(n.startsAtCap, n.overflowCap - 439.27, "cap", 0.01);
-  near(n.startsAtPace, n.overflowPace - 439.27, "pace", 0.01);
-  assert.ok(n.startsAtPace <= n.startsAtCap);
+  near(n.card, 439.27, "no shares: the whole card is still to pay");
+  near(n.short, 0, "a pace or a daily cap makes nothing short");
+  near(n.startsAt, -439.27);
   assert.ok(n.nextVariable > 0);
-  near(n.nextVariableAfterCap, n.nextVariable + n.startsAtCap, "after", 0.01);
-  /* a one-off marked on card adds to what lands on the statement */
+  near(n.nextVariableAfter, n.nextVariable + n.startsAt, "after", 0.01);
+  /* a dated purchase that will not fit is short by the part that does not */
   d.purchases.push({ id: "tvc", env: "planned", name: "Headphones", price: 300, by: "2026-12-20", on_card: "yes", type: "oneoff" });
   var n2 = Calc.nextMonthStart(b, "2026-12", TODAY, d);
-  near(n2.card, 739.27);
-  near(n2.cardPlanned, 300);
+  near(n2.short, 113.4);
+  near(n2.startsAt, -552.67);
 });
 
 test("endDates: committed envelopes with an end month and instalments", function () {
@@ -114,13 +113,15 @@ test("sweepPlan: spare covers short, never Car, funds or no_sweep", function () 
   d.envelopes.push({ id: "car", name: "Car", kind: "spending", group: "Living", home_acct: "rajhi", standard: 800, order: 10 });
   d.budgets.push({ month: "2026-12", env: "car", amount: 800 });
   var b = Calc.build(d, TODAY);
-  var sp = Calc.sweepPlan(b, "2026-12", TODAY);
-  assert.ok(sp.short.some(function (s) { return s.env === "allowance"; }));
+  var LATE = "2026-12-22";
+  var sp = Calc.sweepPlan(b, "2026-12", LATE, d);
+  assert.strictEqual(sp.short.length, 0, "nothing is below zero and nothing dated is left");
+  assert.ok(sp.spare.length > 0);
   assert.ok(!sp.spare.some(function (s) { return s.env === "car" || s.env === "planned" || s.env === "visa"; }), "car and funds are never swept");
   sp.moves.forEach(function (m) { assert.notStrictEqual(m.from, "car"); });
   /* flagging an envelope no_sweep keeps it out too */
   d.envelopes.filter(function (x) { return x.id === "dining"; })[0].no_sweep = "yes";
-  var sp2 = Calc.sweepPlan(Calc.build(d, TODAY), "2026-12", TODAY);
+  var sp2 = Calc.sweepPlan(Calc.build(d, TODAY), "2026-12", LATE, d);
   assert.ok(!sp2.spare.some(function (s) { return s.env === "dining"; }));
 });
 

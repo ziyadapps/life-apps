@@ -1,5 +1,5 @@
 self.SHELL_APP = "budget";
-self.SHELL_VERSION = "16"; // bump this when any file below changes
+self.SHELL_VERSION = "17"; // bump this when any file below changes
 self.SHELL_FILES = [
   "./",
   "./budget.css",

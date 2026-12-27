@@ -263,10 +263,12 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-top: 10px;
+  min-height: 44px;
+  margin-top: 2px;
+  padding-right: 20px;
   color: var(--accent-text);
   text-decoration: none;
-  font-size: 15px;
+  font-size: 17px;
 }
 
 .amount-input {
@@ -501,12 +503,11 @@ textarea.field-input {
 
 .buy-move {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .buy-move .btn {
-  min-height: 26px;
+  min-width: 44px;
   padding: 0 8px;
   font-size: 12px;
 }
@@ -701,6 +702,10 @@ textarea.field-input {
   color: var(--muted);
 }
 
+/* the account that cannot pay a bill: one more line under the card's, not a new block */
+.nc-line.nc-bill { margin-top: 0; padding-top: 0; border-top: 0; color: var(--bad); }
+.nc-line + .nc-line.nc-bill { margin-top: 2px; }
+
 /* the daily allowance */
 .daily {
   display: block;
@@ -834,3 +839,97 @@ textarea.field-input {
 #share-list .amt.muted { color: var(--muted); }
 .undo { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 11; display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 32px); padding: 4px 6px 4px 14px; border-radius: 12px; background: var(--ink); color: var(--ground); font-size: 14px; }
 .undo .btn { min-height: 44px; min-width: 64px; color: inherit; font-weight: 700; text-decoration: underline; }
+
+/* the top card's one plain line */
+.nc-status { display: block; font-size: 16px; font-weight: 600; line-height: 1.4; }
+.nextcard[data-tone="bad"] .nc-status { color: var(--bad); }
+.row-sub.wrap { white-space: normal; overflow: visible; text-overflow: clip; }
+
+/* new data arrived while a form is open */
+.stale {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  min-height: 44px;
+  padding: 8px 18px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--surface);
+  font: inherit;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* room */
+.note.neg, .kv > span:last-child.neg { color: var(--bad); }
+.note a { color: var(--accent); }
+
+/* ---- screens, Budget 17 ----------------------------------------- */
+
+/* buttons and link buttons in the app's colour, never the browser's blue */
+.btn { text-decoration: none; }
+.btn:not(.btn-primary):not(.btn-quiet):not(.armed) { color: var(--accent-text); }
+a.btn-primary { color: var(--accent-ink); }
+a.btn-quiet { color: var(--muted); }
+.toggle button { min-height: 44px; }
+.sms-raw summary, .trip summary { min-height: 44px; padding: 12px 0; }
+
+/* the top card: headline, one line per short envelope, then the card */
+.nc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 15px; line-height: 1.5; }
+.nc-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }
+.nc-amt { flex: none; font-weight: 600; white-space: nowrap; }
+.nc-more { color: var(--muted); font-size: 13px; }
+
+.env-promised { color: var(--ink); }
+.row-title.wraps { white-space: normal; overflow: visible; }
+.env-actions { margin: 12px 0; }
+.env-actions .btn { flex: 1 1 auto; padding: 0 10px; white-space: nowrap; }
+#room-cash a { padding: 14px 4px; }
+#credit-left { margin: 0 0 16px; }
+
+/* add spending: the amount and where it came from, side by side */
+.pay-top { display: flex; align-items: flex-end; gap: 10px; margin: 14px 0 10px; }
+.pay-top .amount-input { flex: 1; min-width: 0; }
+.pay-from { flex: 0 0 51%; min-width: 0; }
+.pay-from .field-label { margin-bottom: 4px; font-size: 13px; }
+.pay-from .select { padding-left: 8px; padding-right: 8px; }
+.pay-top .amount-input { font-size: 36px; }
+.select.need { border-color: var(--warn); }
+.save-bar .form-error:empty { display: none; }
+.save-bar .form-error { margin-bottom: 8px; background: var(--ground); }
+/* an Arabic name keeps its own direction, so it is cut at its end, not its start */
+.env-name, .nc-name { unicode-bidi: plaintext; text-align: left; }
+.save-bar .note { margin: 0 0 8px; }
+/* a question asked at saving sits over the fields, so it is solid */
+.save-bar .ask { margin: 0 0 8px; padding: 10px 0 0; border-top: 1px solid var(--line); border-bottom: 0; background: var(--ground); }
+.save-bar .ask .btn-row { margin-top: 0; }
+
+/* move money: the amount and what it does, above the keyboard */
+.amount-row { margin-top: 20px; scroll-margin-top: 80px; }
+.amount-row .field { margin-bottom: 4px; min-width: 0; }
+.move-result { margin: 0 0 14px; }
+.move-result .note { margin: 4px 0 0; }
+.move-result .note.result { color: var(--ink); font-weight: 600; font-size: 14px; }
+.move-result .note.warn { color: var(--warn); }
+.move-result .chips { margin-top: 8px; }
+
+.send-now > span:last-child { font-size: 22px; }
+.folded > summary { cursor: pointer; }
+.save-bar .unticked { padding: 4px 0; background: var(--ground); }
+#room-box .form-error:empty { display: none; }
+#room-box form .btn-row { margin-top: 10px; }
+a.row-main { min-height: 44px; }
+
+/* designer's round */
+.field[hidden] { display: none; }
+.pay-top { scroll-margin-top: 80px; }
+.back { max-width: 100%; white-space: nowrap; }
+.back bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#carrying .kv { align-items: baseline; gap: 12px; }
+#carrying .kv > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; text-align: left; }
+.carry-side { display: block; white-space: nowrap; }
+.bank-next { display: flex; align-items: center; min-height: 44px; color: var(--accent-text); font-size: 14px; font-weight: 600; }

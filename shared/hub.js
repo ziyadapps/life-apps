@@ -218,6 +218,10 @@
     }
     /* writing to a row that was deleted brings it back, unless this write deletes it */
     if (merged.del && !Object.prototype.hasOwnProperty.call(row, "del")) set("del", "");
+    /* "undone" and "skipped" say how a row was deleted; the sheet keeps its own time in del. Any later write clears them */
+    ["undone", "skipped"].forEach(function (k) {
+      if (merged[k] && !Object.prototype.hasOwnProperty.call(row, k)) set(k, "");
+    });
     Object.keys(row).forEach(function (k) {
       if (k !== "ts" && k !== "id") set(k, row[k]);
     });
@@ -383,6 +387,8 @@
     Object.keys(this.tables).forEach(function (name) {
       var t = self.tables[name];
       Object.keys(t).forEach(function (id) {
+        /* a bill's or subscription's row stays: its id is what stops it posting a second time */
+        if (name === "payments" && /^(bill|sub)-/.test(id)) return;
         if (t[id].del && t[id].del < cutoff && !self.outbox[name + "/" + id]) delete t[id];
       });
     });

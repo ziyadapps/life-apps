@@ -3,6 +3,7 @@
 Run: python3 test/browser_dismiss_notfuel.py [app root]   (needs playwright and Chrome)"""
 import functools, http.server, json, os, sys, threading, datetime
 from playwright.sync_api import sync_playwright
+from sheet import store
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 HUB = "https://hub.invalid/exec"
@@ -62,11 +63,7 @@ def handle(route):
     ts = stamp()
     if a == "push":
         for it in body["rows"]:
-            cur = T.setdefault(it["table"], {}).setdefault(it["row"]["id"], {})
-            keys = it["changed"] if cur and it.get("changed") is not None else list(it["row"])
-            for k in keys:
-                cur[k] = it["row"].get(k, "")
-            cur["id"], cur["ts"] = it["row"]["id"], ts
+            store(T, it, ts)
         out = {"ok": True, "ts": ts, "written": len(body["rows"])}
     elif a == "pull":
         since = body.get("since") or ""

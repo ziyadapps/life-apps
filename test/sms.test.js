@@ -31,17 +31,13 @@ test("online purchase", function () {
   assert.strictEqual(r.d.status, "post");
 });
 
-test("declined is ignored with a note, never logged", function () {
-  var a = go("تم رفض عملية شراء\nبطاقة:1234\nSAR 45.00\nلدى:JARIR\n2026-12-05");
-  assert.strictEqual(a.p.type, "declined");
-  assert.strictEqual(a.d.status, "ignored");
-  assert.strictEqual(a.d.why, "declined");
-  assert.ok(a.d.note);
-  var b = go("Your purchase of SAR 45.00 on card 1234 at JARIR was declined");
-  assert.strictEqual(b.d.status, "ignored");
-  assert.strictEqual(b.d.why, "declined");
-  var c = go("عملية مرفوضة بمبلغ 20 ريال بطاقة 1234");
-  assert.strictEqual(c.d.why, "declined");
+test("declined never posts: it waits for him", function () {
+  ["تم رفض عملية شراء\nبطاقة:1234\nSAR 45.00\nلدى:JARIR\n2026-12-05", "Your purchase of SAR 45.00 on card 1234 at JARIR was declined", "عملية مرفوضة بمبلغ 20 ريال بطاقة 1234"].forEach(function (t) {
+    var a = go(t);
+    assert.strictEqual(a.p.type, "declined");
+    assert.strictEqual(a.d.status, "review");
+    assert.strictEqual(a.d.reason, "failed");
+  });
 });
 
 test("reversal gives money back like a refund", function () {
@@ -86,7 +82,7 @@ test("salary and one time codes are ignored", function () {
   assert.strictEqual(a.d.why, "salary");
   var b = go("رمز التحقق 482913 لا تشاركه مع أحد");
   assert.strictEqual(b.d.status, "ignored");
-  assert.strictEqual(b.d.why, "notice");
+  assert.strictEqual(b.d.why, "code");
   var c = go("Your OTP is 482913");
   assert.strictEqual(c.d.status, "ignored");
 });
